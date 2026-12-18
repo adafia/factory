@@ -1,0 +1,45 @@
+[factory]
+base_branch = "main"
+state_dir = ".factory"
+concurrency = 2
+default_max_attempts = 3
+default_timeout_secs = 600
+poll_interval_ms = 2000
+
+[context]
+steering_files = ["AGENTS.md", "CLAUDE.md"]
+max_feedback_chars = 12000
+
+[worker]
+default = "agy"
+
+[worker.profiles.agy]
+kind = "agy"
+args = ["--dangerously-skip-permissions"]
+
+[worker.profiles.claude]
+kind = "claude"
+
+[worker.profiles.codex]
+kind = "codex"
+
+[worker.profiles.gemini]
+kind = "gemini"
+
+[verification]
+holdout_dir = ".factory/holdouts"
+
+[[verification.checks]]
+name = "cargo-test"
+command = "cargo test --offline"
+timeout_secs = 300
+
+[integration]
+mode = "local_merge"
+branch_prefix = "factory/"
+rebase = true
+reverify_after_rebase = true
+cleanup_worktree = true
+
+[policy]
+require_approval = true
