@@ -1,0 +1,5 @@
+/target
+/.factory
+/.idea
+*.swp
+.DS_Store

@@ -1,0 +1,27 @@
+pub mod config;
+pub mod context;
+pub mod engine;
+pub mod error;
+pub mod git;
+pub mod integrator;
+pub mod model;
+pub mod sandbox;
+pub mod spec;
+pub mod store;
+pub mod verifier;
+pub mod worker;
+
+pub use config::{CheckSpec, FactoryConfig, IntegrationMode, WorkerKind, WorkerProfile};
+pub use context::ContextAssembler;
+pub use engine::FactoryEngine;
+pub use error::{FactoryError, Result};
+pub use integrator::{GitIntegrator, IntegrationOutcome, Integrator};
+pub use model::{
+    AttemptRecord, AttemptStatus, CheckResult, CheckTier, FactoryEvent, TaskStatus,
+    VerificationReport, WorkItem,
+};
+pub use sandbox::{GitWorktreeSandbox, Sandbox, SandboxHandle, discover_repo_root};
+pub use spec::WorkSpec;
+pub use store::SqliteStore;
+pub use verifier::{ShellVerifier, Verifier};
+pub use worker::{CliWorker, Worker, WorkerOutcome, WorkerRequest};

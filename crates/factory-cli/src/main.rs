@@ -1,0 +1,469 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use factory_core::{FactoryEngine, WorkSpec, discover_repo_root};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "factory",
+    version,
+    about = "Local-first agentic software factory"
+)]
+struct Cli {
+    /// Path inside the target git repository (defaults to current directory)
+    #[arg(long, global = true)]
+    repo: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Initialize factory.toml and .factory/ in a git repository
+    Init {
+        /// Overwrite existing factory.toml
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Enqueue a work item from a spec file or inline flags
+    Add {
+        /// Path to a Markdown (with +++ TOML frontmatter) or TOML spec file
+        spec: Option<PathBuf>,
+
+        /// Explicit task ID
+        #[arg(long)]
+        id: Option<String>,
+
+        /// Task title (required when no spec file is provided)
+        #[arg(long)]
+        title: Option<String>,
+
+        /// Task description / prompt
+        #[arg(long)]
+        prompt: Option<String>,
+
+        /// Acceptance criteria (may be repeated)
+        #[arg(long = "criteria")]
+        criteria: Vec<String>,
+
+        /// Task IDs this work item depends on (may be repeated)
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+
+        /// Override worker profile (e.g. claude, codex, gemini)
+        #[arg(long)]
+        worker: Option<String>,
+
+        /// Override max verification attempts
+        #[arg(long)]
+        max_attempts: Option<u32>,
+
+        /// Skip the human approval gate for this task
+        #[arg(long)]
+        auto_approve: bool,
+    },
+
+    /// Run a single task or drain all runnable tasks in the queue
+    Run {
+        /// Specific task ID to run (omit to drain the queue)
+        id: Option<String>,
+
+        /// Maximum concurrent tasks when draining the queue
+        #[arg(short = 'j', long)]
+        concurrency: Option<usize>,
+    },
+
+    /// Run the orchestrator as a continuous daemon loop
+    Watch {
+        /// Maximum concurrent tasks
+        #[arg(short = 'j', long)]
+        concurrency: Option<usize>,
+
+        /// Queue polling interval in milliseconds
+        #[arg(long)]
+        poll_ms: Option<u64>,
+    },
+
+    /// Show status of all tasks in the factory queue
+    Status {
+        /// Output JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show detailed metadata, attempts, and events for a task
+    Inspect {
+        id: String,
+    },
+
+    /// View worker/verifier logs and event traces for a task
+    Logs {
+        id: String,
+
+        /// Specific attempt number (defaults to latest)
+        #[arg(long)]
+        attempt: Option<u32>,
+
+        /// Show only structured event log
+        #[arg(long)]
+        events: bool,
+    },
+
+    /// Show the candidate git diff for a task
+    Diff {
+        id: String,
+    },
+
+    /// Approve a task waiting at the human gate and integrate it
+    Approve {
+        id: String,
+    },
+
+    /// Reject a task waiting at the human gate and send feedback back to the worker
+    Reject {
+        id: String,
+
+        #[arg(long, short = 'f')]
+        feedback: String,
+    },
+
+    /// Re-queue a failed task for another attempt
+    Retry {
+        id: String,
+    },
+
+    /// Cancel a task and clean up its worktree
+    Cancel {
+        id: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let start_dir = match cli.repo {
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+    let repo_root = discover_repo_root(&start_dir)
+        .with_context(|| format!("failed to locate git repo from {}", start_dir.display()))?;
+
+    match cli.command {
+        Commands::Init { force } => {
+            let cfg_path = FactoryEngine::init_repo(&repo_root, force).await?;
+            println!("Initialized software factory at {}", cfg_path.display());
+            println!("Tip: add `.factory/` to your .gitignore.");
+        }
+
+        Commands::Add {
+            spec,
+            id,
+            title,
+            prompt,
+            criteria,
+            depends_on,
+            worker,
+            max_attempts,
+            auto_approve,
+        } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let mut title = title;
+            let mut work_spec = if let Some(path) = spec {
+                WorkSpec::from_file(&path)
+                    .with_context(|| format!("failed to parse spec {}", path.display()))?
+            } else {
+                let title = title
+                    .take()
+                    .context("either a spec file or --title must be provided")?;
+                WorkSpec {
+                    id: None,
+                    title,
+                    description: String::new(),
+                    acceptance_criteria: vec![],
+                    base_branch: None,
+                    worker: None,
+                    depends_on: vec![],
+                    max_attempts: None,
+                    timeout_secs: None,
+                    require_approval: None,
+                    holdout_checks: vec![],
+                }
+            };
+
+            if let Some(id) = id {
+                work_spec.id = Some(id);
+            }
+            if let Some(title) = title {
+                work_spec.title = title;
+            }
+            if let Some(prompt) = prompt {
+                work_spec.description = prompt;
+            }
+            if !criteria.is_empty() {
+                work_spec.acceptance_criteria.extend(criteria);
+            }
+            if !depends_on.is_empty() {
+                work_spec.depends_on.extend(depends_on);
+            }
+            if let Some(worker) = worker {
+                work_spec.worker = Some(worker);
+            }
+            if let Some(max_attempts) = max_attempts {
+                work_spec.max_attempts = Some(max_attempts);
+            }
+            if auto_approve {
+                work_spec.require_approval = Some(false);
+            }
+
+            let item = engine.enqueue(work_spec)?;
+            println!("Queued task `{}`: {}", item.id, item.title);
+        }
+
+        Commands::Run { id, concurrency } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            if let Some(task_id) = id {
+                let item = engine.run_task(&task_id).await?;
+                println!(
+                    "Task `{}` finished with status: {} (attempts: {}/{})",
+                    item.id, item.status, item.current_attempt, item.max_attempts
+                );
+            } else {
+                let conc = concurrency.unwrap_or(engine.config().factory.concurrency);
+                let results = engine.drain_queue(conc).await?;
+                if results.is_empty() {
+                    println!("No runnable tasks in queue.");
+                } else {
+                    for item in results {
+                        println!(
+                            "  {:<28} {:<18} attempts={}/{}",
+                            item.id, item.status, item.current_attempt, item.max_attempts
+                        );
+                    }
+                }
+            }
+        }
+
+        Commands::Watch {
+            concurrency,
+            poll_ms,
+        } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let conc = concurrency.unwrap_or(engine.config().factory.concurrency);
+            let poll = Duration::from_millis(
+                poll_ms.unwrap_or(engine.config().factory.poll_interval_ms),
+            );
+            println!(
+                "Watching factory queue in {} (concurrency={}, poll={}ms). Press Ctrl-C to stop.",
+                engine.repo_root().display(),
+                conc,
+                poll.as_millis()
+            );
+            engine
+                .watch(conc, poll, async {
+                    let _ = tokio::signal::ctrl_c().await;
+                    println!("\nShutting down gracefully...");
+                })
+                .await?;
+        }
+
+        Commands::Status { json } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let tasks = engine.list_tasks()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tasks)?);
+                return Ok(());
+            }
+            if tasks.is_empty() {
+                println!("No tasks in queue. Add one with `factory add`.");
+                return Ok(());
+            }
+            println!(
+                "{:<28} {:<18} {:<10} {:<10} {}",
+                "ID", "STATUS", "ATTEMPTS", "WORKER", "TITLE"
+            );
+            println!("{}", "-".repeat(92));
+            for t in tasks {
+                let worker = t
+                    .worker
+                    .as_deref()
+                    .unwrap_or(&engine.config().worker.default);
+                println!(
+                    "{:<28} {:<18} {:<10} {:<10} {}",
+                    t.id,
+                    t.status.as_str(),
+                    format!("{}/{}", t.current_attempt, t.max_attempts),
+                    worker,
+                    t.title
+                );
+            }
+        }
+
+        Commands::Inspect { id } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let task = engine.get_task(&id)?;
+            let attempts = engine.list_attempts(&id)?;
+            let events = engine.list_events(&id)?;
+
+            println!("Task:        {}", task.id);
+            println!("Title:       {}", task.title);
+            println!("Status:      {}", task.status);
+            println!("Base branch: {}", task.base_branch);
+            println!(
+                "Branch:      {}",
+                task.branch_name.as_deref().unwrap_or("-")
+            );
+            println!(
+                "Worktree:    {}",
+                task.worktree_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            );
+            println!("Attempts:    {}/{}", task.current_attempt, task.max_attempts);
+            if !task.depends_on.is_empty() {
+                println!("Depends on:  {}", task.depends_on.join(", "));
+            }
+            if !task.acceptance_criteria.is_empty() {
+                println!("\nAcceptance Criteria:");
+                for c in &task.acceptance_criteria {
+                    println!("  - {c}");
+                }
+            }
+            if let Some(fb) = &task.last_feedback {
+                println!("\nLast Feedback:\n{fb}");
+            }
+            if !attempts.is_empty() {
+                println!("\nAttempts:");
+                for a in attempts {
+                    println!(
+                        "  #{} [{}] worker={} exit={:?} summary={}",
+                        a.attempt_num,
+                        a.status,
+                        a.worker_name,
+                        a.worker_exit_code,
+                        a.summary.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            if !events.is_empty() {
+                println!("\nRecent Events:");
+                for ev in events.iter().rev().take(10).rev() {
+                    println!(
+                        "  [{}] {}: {}",
+                        ev.created_at.format("%H:%M:%S"),
+                        ev.event_type,
+                        ev.message
+                    );
+                }
+            }
+        }
+
+        Commands::Logs {
+            id,
+            attempt,
+            events,
+        } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let evs = engine.list_events(&id)?;
+            if events {
+                for ev in evs {
+                    println!(
+                        "[{}] attempt={:?} {}: {}",
+                        ev.created_at.to_rfc3339(),
+                        ev.attempt_num,
+                        ev.event_type,
+                        ev.message
+                    );
+                }
+                return Ok(());
+            }
+
+            let attempts = engine.list_attempts(&id)?;
+            if attempts.is_empty() {
+                bail!("no attempts recorded yet for task `{id}`");
+            }
+            let selected = match attempt {
+                Some(n) => attempts
+                    .into_iter()
+                    .find(|a| a.attempt_num == n)
+                    .with_context(|| format!("attempt #{n} not found for task `{id}`"))?,
+                None => attempts.into_iter().last().unwrap(),
+            };
+
+            println!(
+                "=== Task `{id}` Attempt #{} (worker={}, status={}) ===",
+                selected.attempt_num, selected.worker_name, selected.status
+            );
+            if let Some(path) = selected.log_path {
+                if path.exists() {
+                    println!("{}", std::fs::read_to_string(&path)?);
+                } else {
+                    println!("(log file {} not found)", path.display());
+                }
+            }
+            if let Some(report) = selected.verification {
+                println!("=== Verification Report (passed={}) ===", report.passed);
+                for r in report.results {
+                    println!(
+                        "  [{:?}] {} -> {} ({}ms)",
+                        r.tier,
+                        r.name,
+                        if r.passed { "PASS" } else { "FAIL" },
+                        r.duration_ms
+                    );
+                    if !r.passed {
+                        if !r.stdout.trim().is_empty() {
+                            println!("    stdout: {}", r.stdout.trim());
+                        }
+                        if !r.stderr.trim().is_empty() {
+                            println!("    stderr: {}", r.stderr.trim());
+                        }
+                    }
+                }
+            }
+        }
+
+        Commands::Diff { id } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let diff = engine.diff(&id).await?;
+            if diff.trim().is_empty() {
+                println!("(no diff)");
+            } else {
+                print!("{diff}");
+            }
+        }
+
+        Commands::Approve { id } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let item = engine.approve(&id).await?;
+            println!("Approved task `{}` -> status: {}", item.id, item.status);
+        }
+
+        Commands::Reject { id, feedback } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let item = engine.reject(&id, &feedback)?;
+            println!(
+                "Rejected task `{}` -> status: {} (re-queued with feedback)",
+                item.id, item.status
+            );
+        }
+
+        Commands::Retry { id } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let item = engine.retry(&id)?;
+            println!("Re-queued task `{}` -> status: {}", item.id, item.status);
+        }
+
+        Commands::Cancel { id } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let item = engine.cancel(&id).await?;
+            println!("Cancelled task `{}` -> status: {}", item.id, item.status);
+        }
+    }
+
+    Ok(())
+}
