@@ -57,13 +57,10 @@ impl CliWorker {
                 .replace("{task_id}", &req.task.id)
         };
 
+        let bin = self.profile.effective_command().to_string();
+
         match self.profile.kind {
             WorkerKind::Agy => {
-                let bin = self
-                    .profile
-                    .command
-                    .clone()
-                    .unwrap_or_else(|| "agy".to_string());
                 let mut args = vec!["--disable-slash-commands".to_string()];
                 args.extend(self.profile.args.iter().map(|a| expand(a)));
                 args.push("-p".to_string());
@@ -71,44 +68,24 @@ impl CliWorker {
                 (bin, args)
             }
             WorkerKind::Claude => {
-                let bin = self
-                    .profile
-                    .command
-                    .clone()
-                    .unwrap_or_else(|| "claude".to_string());
                 let mut args: Vec<String> = self.profile.args.iter().map(|a| expand(a)).collect();
                 args.push("-p".to_string());
                 args.push(req.prompt.clone());
                 (bin, args)
             }
             WorkerKind::Codex => {
-                let bin = self
-                    .profile
-                    .command
-                    .clone()
-                    .unwrap_or_else(|| "codex".to_string());
                 let mut args = vec!["exec".to_string()];
                 args.extend(self.profile.args.iter().map(|a| expand(a)));
                 args.push(req.prompt.clone());
                 (bin, args)
             }
             WorkerKind::Gemini => {
-                let bin = self
-                    .profile
-                    .command
-                    .clone()
-                    .unwrap_or_else(|| "gemini".to_string());
                 let mut args: Vec<String> = self.profile.args.iter().map(|a| expand(a)).collect();
                 args.push("-p".to_string());
                 args.push(req.prompt.clone());
                 (bin, args)
             }
             WorkerKind::Shell => {
-                let bin = self
-                    .profile
-                    .command
-                    .clone()
-                    .unwrap_or_else(|| "sh".to_string());
                 let args: Vec<String> = self.profile.args.iter().map(|a| expand(a)).collect();
                 (bin, args)
             }

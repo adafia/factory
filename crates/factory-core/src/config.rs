@@ -287,6 +287,21 @@ pub struct WorkerProfile {
     pub timeout_secs: Option<u64>,
 }
 
+impl WorkerProfile {
+    pub fn effective_command(&self) -> &str {
+        match &self.command {
+            Some(cmd) => cmd.as_str(),
+            None => match self.kind {
+                WorkerKind::Agy => "agy",
+                WorkerKind::Claude => "claude",
+                WorkerKind::Codex => "codex",
+                WorkerKind::Gemini => "gemini",
+                WorkerKind::Shell => "sh",
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VerificationSettings {
     #[serde(default)]

@@ -222,6 +222,7 @@ dependencies = [
  "clap",
  "factory-core",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

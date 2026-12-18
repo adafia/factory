@@ -1,9 +1,10 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use factory_core::{FactoryEngine, WorkSpec, discover_repo_root};
+use factory_core::{FactoryEngine, WorkSpec, discover_repo_root, run_doctor};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -140,15 +141,63 @@ enum Commands {
     Cancel {
         id: String,
     },
+
+    /// Run preflight diagnostics on the repository and local environment
+    Doctor {
+        /// Output diagnostic report as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let start_dir = match cli.repo {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
+
+    if let Commands::Doctor { json } = cli.command {
+        let target_root = discover_repo_root(&start_dir).unwrap_or(start_dir);
+        let report = run_doctor(&target_root).await;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("Factory Doctor: {}\n", report.repo_root.display());
+            for check in &report.checks {
+                println!(
+                    "  [{:<4}] {:<20} {}",
+                    check.status.label(),
+                    check.name,
+                    check.details
+                );
+            }
+            println!(
+                "\nSummary: {} passed, {} warnings, {} failed ({})",
+                report.pass_count(),
+                report.warn_count(),
+                report.fail_count(),
+                if report.passed { "PASS" } else { "FAIL" }
+            );
+        }
+        return Ok(if report.passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+
     let repo_root = discover_repo_root(&start_dir)
         .with_context(|| format!("failed to locate git repo from {}", start_dir.display()))?;
 
@@ -275,11 +324,11 @@ async fn main() -> Result<()> {
             let tasks = engine.list_tasks()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&tasks)?);
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             if tasks.is_empty() {
                 println!("No tasks in queue. Add one with `factory add`.");
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             println!(
                 "{:<28} {:<18} {:<10} {:<10} {}",
@@ -379,7 +428,7 @@ async fn main() -> Result<()> {
                         ev.message
                     );
                 }
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
 
             let attempts = engine.list_attempts(&id)?;
@@ -463,7 +512,9 @@ async fn main() -> Result<()> {
             let item = engine.cancel(&id).await?;
             println!("Cancelled task `{}` -> status: {}", item.id, item.status);
         }
+
+        Commands::Doctor { .. } => unreachable!("handled before repo discovery"),
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

@@ -85,6 +85,11 @@ impl FactoryEngine {
         &self.repo_root
     }
 
+    /// Runs preflight diagnostics against a repository without requiring a valid `factory.toml`.
+    pub async fn doctor(repo_root: &Path) -> crate::doctor::DoctorReport {
+        crate::doctor::run_doctor(repo_root).await
+    }
+
     /// Initializes `factory.toml` and `.factory/` directories inside a git repository.
     pub async fn init_repo(repo_root: &Path, force: bool) -> Result<PathBuf> {
         let cfg_path = repo_root.join(crate::config::DEFAULT_CONFIG_FILENAME);

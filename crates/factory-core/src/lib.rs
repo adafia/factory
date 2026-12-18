@@ -1,5 +1,6 @@
 pub mod config;
 pub mod context;
+pub mod doctor;
 pub mod engine;
 pub mod error;
 pub mod git;
@@ -13,6 +14,7 @@ pub mod worker;
 
 pub use config::{CheckSpec, FactoryConfig, IntegrationMode, WorkerKind, WorkerProfile};
 pub use context::ContextAssembler;
+pub use doctor::{DoctorCheck, DoctorReport, DoctorStatus, run_doctor};
 pub use engine::FactoryEngine;
 pub use error::{FactoryError, Result};
 pub use integrator::{GitIntegrator, IntegrationOutcome, Integrator};
