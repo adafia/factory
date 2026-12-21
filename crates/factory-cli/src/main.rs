@@ -1,10 +1,14 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use factory_core::{FactoryEngine, WorkSpec, discover_repo_root, run_doctor};
+use factory_core::{
+    CleanOptions, CleanReport, FactoryEngine, FactoryEvent, WorkSpec, discover_repo_root,
+    run_doctor,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -76,6 +80,10 @@ enum Commands {
         /// Maximum concurrent tasks when draining the queue
         #[arg(short = 'j', long)]
         concurrency: Option<usize>,
+
+        /// Suppress live lifecycle progress lines on stderr
+        #[arg(short = 'q', long)]
+        quiet: bool,
     },
 
     /// Run the orchestrator as a continuous daemon loop
@@ -87,6 +95,10 @@ enum Commands {
         /// Queue polling interval in milliseconds
         #[arg(long)]
         poll_ms: Option<u64>,
+
+        /// Suppress live lifecycle progress lines on stderr
+        #[arg(short = 'q', long)]
+        quiet: bool,
     },
 
     /// Show status of all tasks in the factory queue
@@ -145,6 +157,21 @@ enum Commands {
     /// Run preflight diagnostics on the repository and local environment
     Doctor {
         /// Output diagnostic report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Safely remove orphaned or terminal worktrees and optionally old logs
+    Clean {
+        /// Show what would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Also remove log directories for done, cancelled, or unknown tasks
+        #[arg(long)]
+        all_logs: bool,
+
+        /// Output cleanup report as JSON
         #[arg(long)]
         json: bool,
     },
@@ -272,8 +299,12 @@ async fn run() -> Result<ExitCode> {
             println!("Queued task `{}`: {}", item.id, item.title);
         }
 
-        Commands::Run { id, concurrency } => {
-            let engine = FactoryEngine::open(repo_root)?;
+        Commands::Run {
+            id,
+            concurrency,
+            quiet,
+        } => {
+            let engine = attach_progress_listener(FactoryEngine::open(repo_root)?, quiet);
             if let Some(task_id) = id {
                 let item = engine.run_task(&task_id).await?;
                 println!(
@@ -299,8 +330,9 @@ async fn run() -> Result<ExitCode> {
         Commands::Watch {
             concurrency,
             poll_ms,
+            quiet,
         } => {
-            let engine = FactoryEngine::open(repo_root)?;
+            let engine = attach_progress_listener(FactoryEngine::open(repo_root)?, quiet);
             let conc = concurrency.unwrap_or(engine.config().factory.concurrency);
             let poll = Duration::from_millis(
                 poll_ms.unwrap_or(engine.config().factory.poll_interval_ms),
@@ -513,8 +545,96 @@ async fn run() -> Result<ExitCode> {
             println!("Cancelled task `{}` -> status: {}", item.id, item.status);
         }
 
+        Commands::Clean {
+            dry_run,
+            all_logs,
+            json,
+        } => {
+            let engine = FactoryEngine::open(repo_root)?;
+            let report = engine.clean(CleanOptions { dry_run, all_logs }).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_clean_report(&report);
+            }
+        }
+
         Commands::Doctor { .. } => unreachable!("handled before repo discovery"),
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn format_progress_line(event: &FactoryEvent) -> String {
+    format!(
+        "[{}] [{}] {}: {}",
+        event.created_at.format("%H:%M:%S"),
+        event.task_id,
+        event.event_type,
+        event.message
+    )
+}
+
+fn attach_progress_listener(engine: FactoryEngine, quiet: bool) -> FactoryEngine {
+    if quiet {
+        return engine;
+    }
+    engine.with_event_listener(Arc::new(|event| {
+        eprintln!("{}", format_progress_line(event));
+    }))
+}
+
+fn print_clean_report(report: &CleanReport) {
+    let verb = if report.dry_run {
+        "Would remove"
+    } else {
+        "Removed"
+    };
+    let header = if report.dry_run {
+        "Factory Clean (dry run)"
+    } else {
+        "Factory Clean"
+    };
+    println!("{header}:");
+
+    if !report.removed_worktrees.is_empty() {
+        println!("  {verb} worktrees ({}):", report.removed_worktrees.len());
+        for p in &report.removed_worktrees {
+            println!("    - {}", p.display());
+        }
+    }
+
+    if !report.removed_logs.is_empty() {
+        println!("  {verb} logs ({}):", report.removed_logs.len());
+        for p in &report.removed_logs {
+            println!("    - {}", p.display());
+        }
+    }
+
+    if !report.skipped_active.is_empty() {
+        println!(
+            "  Skipped active/failed tasks ({}): {}",
+            report.skipped_active.len(),
+            report.skipped_active.join(", ")
+        );
+    }
+
+    if report.removed_worktrees.is_empty()
+        && report.removed_logs.is_empty()
+        && report.skipped_active.is_empty()
+    {
+        println!("  Nothing to clean.");
+    } else {
+        let action = if report.dry_run {
+            "would be removed"
+        } else {
+            "removed"
+        };
+        println!(
+            "Summary: {} worktree(s) and {} log dir(s) {action}, {} active/failed task(s) skipped.",
+            report.removed_worktrees.len(),
+            report.removed_logs.len(),
+            report.skipped_active.len(),
+        );
+    }
 }

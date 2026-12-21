@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 
+use crate::clean::{CleanOptions, CleanReport};
 use crate::config::{FactoryConfig, IntegrationMode};
 use crate::context::ContextAssembler;
 use crate::error::{FactoryError, Result};
@@ -19,6 +20,9 @@ use crate::store::SqliteStore;
 use crate::verifier::{ShellVerifier, Verifier};
 use crate::worker::{CliWorker, Worker, WorkerRequest};
 
+/// Callback invoked synchronously whenever `FactoryEngine` records a lifecycle event.
+pub type EventListener = Arc<dyn Fn(&FactoryEvent) + Send + Sync>;
+
 /// The Orchestrator primitive: coordinates the end-to-end closed loop across all primitives.
 #[derive(Clone)]
 pub struct FactoryEngine {
@@ -29,6 +33,7 @@ pub struct FactoryEngine {
     sandbox: Arc<dyn Sandbox>,
     verifier: Arc<dyn Verifier>,
     integrator: Arc<dyn Integrator>,
+    event_listener: Option<EventListener>,
 }
 
 impl FactoryEngine {
@@ -56,6 +61,7 @@ impl FactoryEngine {
             sandbox,
             verifier,
             integrator,
+            event_listener: None,
         })
     }
 
@@ -74,6 +80,12 @@ impl FactoryEngine {
         self
     }
 
+    /// Registers a listener invoked whenever this engine records a lifecycle event.
+    pub fn with_event_listener(mut self, listener: EventListener) -> Self {
+        self.event_listener = Some(listener);
+        self
+    }
+
     pub fn config(&self) -> &FactoryConfig {
         &self.config
     }
@@ -89,6 +101,28 @@ impl FactoryEngine {
     /// Runs preflight diagnostics against a repository without requiring a valid `factory.toml`.
     pub async fn doctor(repo_root: &Path) -> crate::doctor::DoctorReport {
         crate::doctor::run_doctor(repo_root).await
+    }
+
+    /// Safely cleans up orphaned or terminal (`done`/`cancelled`) worktrees and optionally logs.
+    pub async fn clean(&self, opts: CleanOptions) -> Result<CleanReport> {
+        crate::clean::clean_workspace(&self.repo_root, &self.config, &self.store, opts).await
+    }
+
+    fn record_event(
+        &self,
+        task_id: &str,
+        attempt_num: Option<u32>,
+        event_type: &str,
+        message: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<FactoryEvent> {
+        let event = self
+            .store
+            .record_event(task_id, attempt_num, event_type, message, metadata)?;
+        if let Some(listener) = &self.event_listener {
+            listener(&event);
+        }
+        Ok(event)
     }
 
     /// Initializes `factory.toml` and `.factory/` directories inside a git repository.
@@ -161,7 +195,7 @@ impl FactoryEngine {
         }
 
         self.store.insert_task(&item)?;
-        self.store.record_event(
+        self.record_event(
             &item.id,
             None,
             "task.queued",
@@ -211,7 +245,7 @@ impl FactoryEngine {
         let concurrency = concurrency.max(1);
         let recovered = self.store.recover_interrupted_tasks()?;
         if recovered > 0 {
-            self.store.record_event(
+            self.record_event(
                 "_engine",
                 None,
                 "engine.recover",
@@ -246,7 +280,7 @@ impl FactoryEngine {
                     Ok((_, Ok(item))) => completed.push(item),
                     Ok((id, Err(e))) => {
                         let _ = self.store.update_task_status(&id, TaskStatus::Failed);
-                        let _ = self.store.record_event(
+                        let _ = self.record_event(
                             &id,
                             None,
                             "task.error",
@@ -277,7 +311,16 @@ impl FactoryEngine {
     {
         let _watch_lock = WatchLock::acquire(self.config.watch_lock_path(&self.repo_root))?;
         let concurrency = concurrency.max(1);
-        let _ = self.store.recover_interrupted_tasks()?;
+        let recovered = self.store.recover_interrupted_tasks()?;
+        if recovered > 0 {
+            let _ = self.record_event(
+                "_engine",
+                None,
+                "engine.recover",
+                &format!("Recovered {recovered} interrupted task(s) back to queued"),
+                None,
+            );
+        }
         let mut join_set: JoinSet<(String, Result<WorkItem>)> = JoinSet::new();
         tokio::pin!(shutdown);
 
@@ -302,7 +345,7 @@ impl FactoryEngine {
                 Some(joined) = join_set.join_next(), if !join_set.is_empty() => {
                     if let Ok((id, Err(e))) = joined {
                         let _ = self.store.update_task_status(&id, TaskStatus::Failed);
-                        let _ = self.store.record_event(
+                        let _ = self.record_event(
                             &id,
                             None,
                             "task.error",
@@ -330,7 +373,7 @@ impl FactoryEngine {
                 to: TaskStatus::Integrating.to_string(),
             });
         }
-        self.store.record_event(
+        self.record_event(
             task_id,
             Some(task.current_attempt),
             "gate.approved",
@@ -356,7 +399,7 @@ impl FactoryEngine {
         self.store.set_task_feedback(task_id, Some(&formatted))?;
         self.store.ensure_remaining_attempt(task_id)?;
         self.store.update_task_status(task_id, TaskStatus::Queued)?;
-        self.store.record_event(
+        self.record_event(
             task_id,
             Some(task.current_attempt),
             "gate.rejected",
@@ -378,7 +421,7 @@ impl FactoryEngine {
         }
         self.store.ensure_remaining_attempt(task_id)?;
         self.store.update_task_status(task_id, TaskStatus::Queued)?;
-        self.store.record_event(
+        self.record_event(
             task_id,
             Some(task.current_attempt),
             "task.retried",
@@ -396,7 +439,7 @@ impl FactoryEngine {
         }
         self.store
             .update_task_status(task_id, TaskStatus::Cancelled)?;
-        self.store.record_event(
+        self.record_event(
             task_id,
             Some(task.current_attempt),
             "task.cancelled",
@@ -411,7 +454,7 @@ impl FactoryEngine {
             let mut task = self.store.get_task(task_id)?;
             if task.current_attempt >= task.max_attempts {
                 self.store.update_task_status(task_id, TaskStatus::Failed)?;
-                self.store.record_event(
+                self.record_event(
                     task_id,
                     Some(task.current_attempt),
                     "task.failed",
@@ -428,7 +471,7 @@ impl FactoryEngine {
                 Ok(h) => h,
                 Err(e) => {
                     self.store.update_task_status(task_id, TaskStatus::Failed)?;
-                    self.store.record_event(
+                    self.record_event(
                         task_id,
                         Some(task.current_attempt),
                         "sandbox.failed",
@@ -447,7 +490,7 @@ impl FactoryEngine {
             let attempt_num = self.store.increment_attempt(task_id)?;
             task = self.store.get_task(task_id)?;
 
-            self.store.record_event(
+            self.record_event(
                 task_id,
                 Some(attempt_num),
                 "sandbox.ready",
@@ -478,7 +521,7 @@ impl FactoryEngine {
             let attempt_id =
                 self.store
                     .start_attempt(task_id, attempt_num, worker.name(), Some(&log_file))?;
-            self.store.record_event(
+            self.record_event(
                 task_id,
                 Some(attempt_num),
                 "worker.started",
@@ -508,7 +551,7 @@ impl FactoryEngine {
                         Some(&msg),
                     )?;
                     self.store.set_task_feedback(task_id, Some(&msg))?;
-                    self.store.record_event(
+                    self.record_event(
                         task_id,
                         Some(attempt_num),
                         "worker.failed",
@@ -539,7 +582,7 @@ impl FactoryEngine {
                     Some("worker exited non-zero"),
                 )?;
                 self.store.set_task_feedback(task_id, Some(&feedback))?;
-                self.store.record_event(
+                self.record_event(
                     task_id,
                     Some(attempt_num),
                     "worker.failed",
@@ -558,7 +601,7 @@ impl FactoryEngine {
                 return self.store.get_task(task_id);
             }
 
-            self.store.record_event(
+            self.record_event(
                 task_id,
                 Some(attempt_num),
                 "worker.completed",
@@ -595,7 +638,7 @@ impl FactoryEngine {
                     Some(&summary),
                 )?;
                 self.store.set_task_feedback(task_id, Some(&feedback))?;
-                self.store.record_event(
+                self.record_event(
                     task_id,
                     Some(attempt_num),
                     "verification.failed",
@@ -619,7 +662,7 @@ impl FactoryEngine {
                 Some(&summary),
             )?;
             self.store.set_task_feedback(task_id, None)?;
-            self.store.record_event(
+            self.record_event(
                 task_id,
                 Some(attempt_num),
                 "verification.passed",
@@ -634,7 +677,7 @@ impl FactoryEngine {
             if require_approval {
                 self.store
                     .update_task_status(task_id, TaskStatus::AwaitingApproval)?;
-                self.store.record_event(
+                self.record_event(
                     task_id,
                     Some(attempt_num),
                     "gate.awaiting_approval",
@@ -669,7 +712,7 @@ impl FactoryEngine {
                 }
                 self.store
                     .update_task_status(&task.id, TaskStatus::Done)?;
-                self.store.record_event(
+                self.record_event(
                     &task.id,
                     Some(task.current_attempt),
                     "task.done",
@@ -683,7 +726,7 @@ impl FactoryEngine {
                 self.store.set_task_feedback(&task.id, Some(&msg))?;
                 self.store
                     .update_task_status(&task.id, TaskStatus::Failed)?;
-                self.store.record_event(
+                self.record_event(
                     &task.id,
                     Some(task.current_attempt),
                     "integration.failed",
@@ -752,7 +795,7 @@ impl FactoryEngine {
                         })
                         .collect::<Vec<_>>()
                 });
-                self.store.record_event(
+                self.record_event(
                     &task.id,
                     None,
                     "engine.blocked",

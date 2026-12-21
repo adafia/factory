@@ -444,24 +444,36 @@ impl SqliteStore {
         event_type: &str,
         message: &str,
         metadata: Option<serde_json::Value>,
-    ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let meta_json = metadata.map(|m| m.to_string());
-        conn.execute(
-            r#"
-            INSERT INTO events (task_id, attempt_num, event_type, message, metadata_json, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            "#,
-            params![
-                task_id,
-                attempt_num,
-                event_type,
-                message,
-                meta_json,
-                Utc::now().to_rfc3339(),
-            ],
-        )?;
-        Ok(())
+    ) -> Result<FactoryEvent> {
+        let created_at = Utc::now();
+        let meta_json = metadata.as_ref().map(|m| m.to_string());
+        let id = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                r#"
+                INSERT INTO events (task_id, attempt_num, event_type, message, metadata_json, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "#,
+                params![
+                    task_id,
+                    attempt_num,
+                    event_type,
+                    message,
+                    meta_json,
+                    created_at.to_rfc3339(),
+                ],
+            )?;
+            conn.last_insert_rowid()
+        };
+        Ok(FactoryEvent {
+            id,
+            task_id: task_id.to_string(),
+            attempt_num,
+            event_type: event_type.to_string(),
+            message: message.to_string(),
+            metadata,
+            created_at,
+        })
     }
 
     pub fn list_events(&self, task_id: &str) -> Result<Vec<FactoryEvent>> {

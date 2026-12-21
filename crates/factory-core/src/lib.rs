@@ -1,3 +1,4 @@
+pub mod clean;
 pub mod config;
 pub mod context;
 pub mod doctor;
@@ -13,10 +14,11 @@ pub mod store;
 pub mod verifier;
 pub mod worker;
 
+pub use clean::{CleanOptions, CleanReport};
 pub use config::{CheckSpec, FactoryConfig, IntegrationMode, WorkerKind, WorkerProfile};
 pub use context::ContextAssembler;
 pub use doctor::{DoctorCheck, DoctorReport, DoctorStatus, run_doctor};
-pub use engine::{FactoryEngine, WatchLock, validate_dependency_graph};
+pub use engine::{EventListener, FactoryEngine, WatchLock, validate_dependency_graph};
 pub use error::{FactoryError, Result};
 pub use integrator::{GitIntegrator, IntegrationOutcome, Integrator};
 pub use model::{

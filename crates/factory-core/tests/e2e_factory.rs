@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use factory_core::{
-    CheckSpec, FactoryConfig, FactoryEngine, FactoryError, GitWorktreeSandbox, IntegrationMode,
-    Sandbox, TaskStatus, WorkSpec, WorkerKind, WorkerProfile, validate_dependency_graph,
+    CheckSpec, CleanOptions, FactoryConfig, FactoryEngine, FactoryError, FactoryEvent,
+    GitWorktreeSandbox, IntegrationMode, Sandbox, TaskStatus, WorkSpec, WorkerKind,
+    WorkerProfile, validate_dependency_graph,
 };
 use tempfile::TempDir;
 
@@ -713,4 +715,246 @@ echo "ok" > "$FACTORY_TASK_ID.txt"
             .any(|e| e.event_type == "engine.blocked"),
         "task waiting on AwaitingApproval should not be marked engine.blocked: {approval_wait_events:?}"
     );
+}
+
+#[tokio::test]
+async fn event_listener_receives_lifecycle_events_during_task_run_and_approval() {
+    let repo = init_temp_git_repo();
+
+    let mut cfg = FactoryConfig::default();
+    cfg.factory.base_branch = "main".to_string();
+    cfg.policy.require_approval = true;
+    cfg.worker.default = "scripted".to_string();
+
+    let worker_script = r#"
+set -e
+if [ "$FACTORY_ATTEMPT" = "1" ]; then
+  echo "bad" > artifact.txt
+else
+  echo "good" > artifact.txt
+fi
+"#;
+
+    cfg.worker.profiles.insert(
+        "scripted".to_string(),
+        WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("sh".to_string()),
+            args: vec!["-c".to_string(), worker_script.to_string()],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        },
+    );
+    cfg.verification.checks.push(CheckSpec {
+        name: "artifact-good".to_string(),
+        command: "test \"$(cat artifact.txt)\" = \"good\"".to_string(),
+        timeout_secs: 30,
+    });
+    cfg.save_to_repo(repo.path()).unwrap();
+
+    let observed: Arc<Mutex<Vec<FactoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_clone = Arc::clone(&observed);
+
+    let engine = FactoryEngine::open(repo.path().to_path_buf())
+        .unwrap()
+        .with_event_listener(Arc::new(move |ev: &FactoryEvent| {
+            observed_clone.lock().unwrap().push(ev.clone());
+        }));
+
+    engine
+        .enqueue(WorkSpec {
+            id: Some("obs-task".to_string()),
+            title: "Observable task".to_string(),
+            description: "Write artifact.txt".to_string(),
+            acceptance_criteria: vec![],
+            base_branch: None,
+            worker: None,
+            depends_on: vec![],
+            max_attempts: Some(2),
+            timeout_secs: Some(30),
+            require_approval: Some(true),
+            holdout_checks: vec![],
+        })
+        .unwrap();
+
+    let paused = engine.run_task("obs-task").await.unwrap();
+    assert_eq!(paused.status, TaskStatus::AwaitingApproval);
+
+    let done = engine.approve("obs-task").await.unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+
+    let events = observed.lock().unwrap().clone();
+    let event_types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        event_types,
+        vec![
+            "task.queued",
+            "sandbox.ready",
+            "worker.started",
+            "worker.completed",
+            "verification.failed",
+            "sandbox.ready",
+            "worker.started",
+            "worker.completed",
+            "verification.passed",
+            "gate.awaiting_approval",
+            "gate.approved",
+            "task.done",
+        ]
+    );
+    assert!(events.iter().all(|e| e.task_id == "obs-task" && e.id > 0));
+
+    // Observed events match persisted SQLite events
+    let persisted = engine.list_events("obs-task").unwrap();
+    assert_eq!(persisted.len(), events.len());
+    for (p, o) in persisted.iter().zip(events.iter()) {
+        assert_eq!(p.id, o.id);
+        assert_eq!(p.event_type, o.event_type);
+        assert_eq!(p.message, o.message);
+    }
+}
+
+#[tokio::test]
+async fn engine_clean_removes_terminal_and_orphaned_worktrees_and_prunes_git_metadata() {
+    let repo = init_temp_git_repo();
+
+    let mut cfg = FactoryConfig::default();
+    cfg.factory.base_branch = "main".to_string();
+    cfg.integration.cleanup_worktree = false;
+    cfg.worker.default = "scripted".to_string();
+    cfg.worker.profiles.insert(
+        "scripted".to_string(),
+        WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("sh".to_string()),
+            args: vec![
+                "-c".to_string(),
+                r#"
+if [ "$FACTORY_TASK_ID" = "failed-task" ]; then
+  echo "boom" >&2
+  exit 1
+fi
+echo "$FACTORY_TASK_ID" > "$FACTORY_TASK_ID.txt"
+"#
+                .to_string(),
+            ],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        },
+    );
+    cfg.save_to_repo(repo.path()).unwrap();
+
+    let engine = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
+
+    // 1. Done task (leaves worktree behind because cleanup_worktree = false)
+    engine.enqueue(simple_spec("done-task", vec![])).unwrap();
+    let done = engine.run_task("done-task").await.unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    let done_wt = done.worktree_path.clone().unwrap();
+    assert!(done_wt.exists());
+
+    // 2. AwaitingApproval task (active -> must be preserved)
+    let mut awaiting_spec = simple_spec("awaiting-task", vec![]);
+    awaiting_spec.require_approval = Some(true);
+    engine.enqueue(awaiting_spec).unwrap();
+    let awaiting = engine.run_task("awaiting-task").await.unwrap();
+    assert_eq!(awaiting.status, TaskStatus::AwaitingApproval);
+    let awaiting_wt = awaiting.worktree_path.clone().unwrap();
+    assert!(awaiting_wt.exists());
+
+    // 3. Failed task (preserved so operator can inspect diff or retry)
+    engine.enqueue(simple_spec("failed-task", vec![])).unwrap();
+    let failed = engine.run_task("failed-task").await.unwrap();
+    assert_eq!(failed.status, TaskStatus::Failed);
+    let failed_wt = failed.worktree_path.clone().unwrap();
+    assert!(failed_wt.exists());
+
+    // 4. Orphaned git worktree with no SQLite row + orphaned log directory
+    let orphan_wt = cfg.worktrees_dir(repo.path()).join("orphan-task");
+    git(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "factory/orphan-task",
+            orphan_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let orphan_log = cfg.logs_dir(repo.path()).join("orphan-task");
+    std::fs::create_dir_all(&orphan_log).unwrap();
+    std::fs::write(orphan_log.join("attempt-1.log"), "orphan log").unwrap();
+
+    // Dry run reports removable worktrees without deleting anything
+    let dry = engine
+        .clean(CleanOptions {
+            dry_run: true,
+            all_logs: false,
+        })
+        .await
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.removed_worktrees, vec![done_wt.clone(), orphan_wt.clone()]);
+    assert!(dry.removed_logs.is_empty());
+    assert_eq!(dry.skipped_active, vec!["awaiting-task", "failed-task"]);
+    assert!(done_wt.exists());
+    assert!(orphan_wt.exists());
+
+    // Real cleanup deletes done + orphan worktrees and prunes git worktree metadata
+    let cleaned = engine
+        .clean(CleanOptions {
+            dry_run: false,
+            all_logs: false,
+        })
+        .await
+        .unwrap();
+    assert!(!cleaned.dry_run);
+    assert_eq!(
+        cleaned.removed_worktrees,
+        vec![done_wt.clone(), orphan_wt.clone()]
+    );
+    assert!(cleaned.removed_logs.is_empty());
+    assert_eq!(cleaned.skipped_active, vec!["awaiting-task", "failed-task"]);
+    assert!(!done_wt.exists());
+    assert!(!orphan_wt.exists());
+    assert!(awaiting_wt.exists());
+    assert!(failed_wt.exists());
+
+    // Verify `git worktree list` no longer has done-task or orphan-task
+    let wt_list = Command::new("git")
+        .args(["worktree", "list"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    let wt_stdout = String::from_utf8_lossy(&wt_list.stdout);
+    assert!(!wt_stdout.contains("done-task"), "git worktree list still mentions done-task: {wt_stdout}");
+    assert!(!wt_stdout.contains("orphan-task"), "git worktree list still mentions orphan-task: {wt_stdout}");
+    assert!(wt_stdout.contains("awaiting-task"));
+    assert!(wt_stdout.contains("failed-task"));
+
+    // Real cleanup with all_logs removes logs for done + orphan, preserving awaiting + failed
+    let cleaned_logs = engine
+        .clean(CleanOptions {
+            dry_run: false,
+            all_logs: true,
+        })
+        .await
+        .unwrap();
+    assert!(cleaned_logs.removed_worktrees.is_empty());
+    assert_eq!(
+        cleaned_logs.removed_logs,
+        vec![
+            cfg.logs_dir(repo.path()).join("done-task"),
+            orphan_log.clone()
+        ]
+    );
+    assert_eq!(
+        cleaned_logs.skipped_active,
+        vec!["awaiting-task", "failed-task"]
+    );
+    assert!(!cfg.logs_dir(repo.path()).join("done-task").exists());
+    assert!(!orphan_log.exists());
+    assert!(cfg.logs_dir(repo.path()).join("awaiting-task").exists());
+    assert!(cfg.logs_dir(repo.path()).join("failed-task").exists());
 }
