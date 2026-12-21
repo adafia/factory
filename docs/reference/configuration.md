@@ -1,0 +1,113 @@
+# Reference: Configuration (`factory.toml`) & Spec Format
+
+## `factory.toml` Schema
+
+`factory.toml` lives at the root of the target Git repository. Every section and field has defaults.
+
+### `[factory]`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `base_branch` | string | `"main"` | Default target branch for sandboxes and integration. |
+| `state_dir` | path | `".factory"` | Directory for SQLite DB, worktrees, logs, and default holdouts. Relative paths resolve from repo root. |
+| `concurrency` | integer | `2` | Default max parallel workers in `run` / `watch`. |
+| `default_max_attempts` | integer | `3` | Default attempt budget per task. |
+| `default_timeout_secs` | integer | `600` | Default per-attempt worker timeout in seconds. |
+| `poll_interval_ms` | integer | `2000` | Default queue polling interval for `factory watch`. |
+
+### `[context]`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `steering_files` | list[string] | `["AGENTS.md", "CLAUDE.md"]` | Repo-relative files read from the worktree and injected under `## Repository Guidelines`. |
+| `max_feedback_chars` | integer | `12000` | Character cap for failure/review feedback injected into retry prompts. |
+
+### `[worker]` & `[worker.profiles.<name>]`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `worker.default` | string | `"claude"` (sample config uses `"agy"`) | Default profile name when a task does not specify `worker`. |
+| `kind` | enum | *required* | One of `"agy"`, `"claude"`, `"codex"`, `"gemini"`, `"shell"`. |
+| `command` | string? | *derived from `kind`* | Optional binary path/name override (`agy`, `claude`, `codex`, `gemini`, `sh`). |
+| `args` | list[string] | `[]` | Extra CLI arguments. Supports template placeholders below. |
+| `env` | map[string,string] | `{}` | Additional environment variables passed to the worker process. |
+| `timeout_secs` | integer? | `null` | Optional profile-level timeout overriding `task.timeout_secs`. |
+
+Built-in fallback profiles exist for `"agy"`, `"claude"`, `"codex"`, and `"gemini"` even if not explicitly declared under `[worker.profiles.*]`.
+
+#### Argument Placeholders
+
+| Placeholder | Value |
+|---|---|
+| `{prompt}` | Full assembled prompt text |
+| `{prompt_file}` | Path to `.factory/logs/<task-id>/attempt-<n>.prompt.md` |
+| `{worktree}` | Absolute path to the task's git worktree |
+| `{task_id}` | Task identifier |
+
+### `[verification]`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `holdout_dir` | path? | `.factory/holdouts` | Directory exposed via `$FACTORY_HOLDOUT_DIR` to holdout checks only. |
+| `checks` | list[CheckSpec] | `[]` | Tier 1 (repo) checks run inside the worktree via `sh -c <command>`. |
+| `holdout_checks` | list[CheckSpec] | `[]` | Tier 2 (global holdout) checks run with `$FACTORY_HOLDOUT_DIR` set. |
+
+#### `CheckSpec` Fields
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | *required* | Human-readable check name shown in reports and logs. |
+| `command` | string | *required* | Shell command executed via `sh -c`. |
+| `timeout_secs` | integer | `300` | Timeout in seconds for this check. |
+
+### `[integration]`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `mode` | enum | `"local_merge"` | `"local_merge"` merges into `base_branch`; `"branch_only"` stops with a verified branch. |
+| `branch_prefix` | string | `"factory/"` | Prefix for task branches (`<prefix><task-id>`). |
+| `rebase` | bool | `true` | Rebase task branch onto latest `base_branch` before integrating. |
+| `reverify_after_rebase` | bool | `true` | Re-run full verification suite on the rebased tip before merging. |
+| `cleanup_worktree` | bool | `true` | Remove task worktree after integration (also deletes branch if merged in `local_merge` mode). |
+
+### `[policy]`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `require_approval` | bool | `true` | When `true`, verified tasks pause at `awaiting_approval` until `factory approve` or `factory reject`. |
+
+---
+
+## Spec File Format (`WorkSpec`)
+
+Three formats are supported by `factory add <file>`:
+1. **Markdown with `+++` TOML frontmatter** (recommended): frontmatter fields below + Markdown body as `description`.
+2. **TOML file (`.toml`)**: full `WorkSpec` struct directly in TOML (including `description`).
+3. **Plain Markdown (`.md`)**: first `# Heading` becomes `title`; remaining lines become `description`.
+
+### Spec Fields
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `id` | string | No | Unique task ID (auto-slugged + 6-char UUID if omitted). |
+| `title` | string | Yes | Concise task title. |
+| `description` | string | No | Detailed requirements (Markdown body in frontmatter format). |
+| `acceptance_criteria` | list[string] | No | Bullet list injected into worker prompt. |
+| `base_branch` | string | No | Overrides `factory.base_branch`. |
+| `worker` | string | No | Overrides `worker.default`. |
+| `depends_on` | list[string] | No | Task IDs that must be `done` before this task runs. |
+| `max_attempts` | integer | No | Overrides `factory.default_max_attempts`. |
+| `timeout_secs` | integer | No | Overrides `factory.default_timeout_secs`. |
+| `require_approval` | bool | No | Overrides `policy.require_approval`. |
+| `holdout_checks` | list[CheckSpec] | No | Task-specific holdout checks appended to global `verification.holdout_checks`. |
+
+---
+
+## Environment Variables Contract
+
+| Variable | Available in Worker | Available in Repo Checks | Available in Holdout Checks | Value |
+|---|---|---|---|---|
+| `FACTORY_TASK_ID` | Yes | Yes | Yes | Current task ID |
+| `FACTORY_ATTEMPT` | Yes | No | No | 1-based attempt number |
+| `FACTORY_PROMPT_FILE` | Yes | No | No | Path to written attempt prompt file |
+| `FACTORY_HOLDOUT_DIR` | **Explicitly removed** | **Explicitly removed** | **Yes** | Resolved `verification.holdout_dir` path |
