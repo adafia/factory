@@ -7,6 +7,7 @@ use tokio::process::Command;
 use crate::config::{CheckSpec, FactoryConfig};
 use crate::error::Result;
 use crate::model::{CheckResult, CheckTier, VerificationReport, WorkItem};
+use crate::process::{CommandRunOutcome, run_command_with_timeout};
 
 /// The Verification Oracle primitive: evaluates candidate changes independently of the worker.
 #[async_trait]
@@ -42,8 +43,7 @@ impl ShellVerifier {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", &spec.command])
             .current_dir(workdir)
-            .env("FACTORY_TASK_ID", task_id)
-            .kill_on_drop(true);
+            .env("FACTORY_TASK_ID", task_id);
 
         if tier == CheckTier::Holdout {
             cmd.env("FACTORY_HOLDOUT_DIR", &self.holdout_dir);
@@ -54,8 +54,8 @@ impl ShellVerifier {
         let start = Instant::now();
         let timeout = Duration::from_secs(spec.timeout_secs);
 
-        match tokio::time::timeout(timeout, cmd.output()).await {
-            Ok(Ok(output)) => CheckResult {
+        match run_command_with_timeout(&mut cmd, timeout).await {
+            Ok(CommandRunOutcome::Completed(output)) => CheckResult {
                 name: spec.name.clone(),
                 tier,
                 command: spec.command.clone(),
@@ -65,7 +65,7 @@ impl ShellVerifier {
                 stderr: String::from_utf8_lossy(&output.stderr).to_string(),
                 duration_ms: start.elapsed().as_millis() as u64,
             },
-            Ok(Err(e)) => CheckResult {
+            Err(e) => CheckResult {
                 name: spec.name.clone(),
                 tier,
                 command: spec.command.clone(),
@@ -75,7 +75,7 @@ impl ShellVerifier {
                 stderr: format!("failed to run check `{}`: {e}", spec.name),
                 duration_ms: start.elapsed().as_millis() as u64,
             },
-            Err(_) => CheckResult {
+            Ok(CommandRunOutcome::TimedOut) => CheckResult {
                 name: spec.name.clone(),
                 tier,
                 command: spec.command.clone(),

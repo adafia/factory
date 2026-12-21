@@ -7,6 +7,7 @@ use tokio::process::Command;
 use crate::config::{WorkerKind, WorkerProfile};
 use crate::error::{FactoryError, Result};
 use crate::model::WorkItem;
+use crate::process::{CommandRunOutcome, run_command_with_timeout};
 
 #[derive(Debug, Clone)]
 pub struct WorkerRequest {
@@ -122,19 +123,16 @@ impl Worker for CliWorker {
             .env("FACTORY_ATTEMPT", req.attempt_num.to_string())
             .env("FACTORY_PROMPT_FILE", &req.prompt_file)
             // Explicitly ensure holdout path is never leaked to the worker environment
-            .env_remove("FACTORY_HOLDOUT_DIR")
-            .kill_on_drop(true);
+            .env_remove("FACTORY_HOLDOUT_DIR");
 
         for (k, v) in &self.profile.env {
             cmd.env(k, v);
         }
 
         let start = Instant::now();
-        let output = match tokio::time::timeout(timeout, cmd.output()).await {
-            Ok(res) => res.map_err(|e| {
-                FactoryError::Worker(format!("failed to spawn worker `{}` ({bin}): {e}", self.name))
-            })?,
-            Err(_) => {
+        let output = match run_command_with_timeout(&mut cmd, timeout).await {
+            Ok(CommandRunOutcome::Completed(output)) => output,
+            Ok(CommandRunOutcome::TimedOut) => {
                 let msg = format!(
                     "worker `{}` timed out after {}s\n",
                     self.name,
@@ -142,6 +140,12 @@ impl Worker for CliWorker {
                 );
                 let _ = write_log(&req.log_file, &bin, &args, &msg, "");
                 return Err(FactoryError::Timeout(timeout.as_secs()));
+            }
+            Err(e) => {
+                return Err(FactoryError::Worker(format!(
+                    "failed to spawn worker `{}` ({bin}): {e}",
+                    self.name
+                )));
             }
         };
 

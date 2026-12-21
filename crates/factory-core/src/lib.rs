@@ -6,6 +6,7 @@ pub mod error;
 pub mod git;
 pub mod integrator;
 pub mod model;
+pub mod process;
 pub mod sandbox;
 pub mod spec;
 pub mod store;
