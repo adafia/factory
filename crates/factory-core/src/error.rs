@@ -25,6 +25,9 @@ pub enum FactoryError {
     #[error("Spec parse error: {0}")]
     SpecParse(String),
 
+    #[error("Invalid task ID: {0}")]
+    InvalidTaskId(String),
+
     #[error("Task not found: {0}")]
     NotFound(String),
 

@@ -10,6 +10,7 @@ use crate::error::{FactoryError, Result};
 use crate::model::{
     AttemptRecord, AttemptStatus, FactoryEvent, TaskStatus, VerificationReport, WorkItem,
 };
+use crate::spec::validate_task_id;
 
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -91,6 +92,7 @@ impl SqliteStore {
     }
 
     pub fn insert_task(&self, item: &WorkItem) -> Result<()> {
+        validate_task_id(&item.id)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             r#"

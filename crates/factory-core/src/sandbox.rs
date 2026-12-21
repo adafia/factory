@@ -6,6 +6,7 @@ use crate::config::FactoryConfig;
 use crate::error::{FactoryError, Result};
 use crate::git;
 use crate::model::WorkItem;
+use crate::spec::validate_task_id;
 
 /// Handle to an active isolated execution environment.
 #[derive(Debug, Clone)]
@@ -51,6 +52,7 @@ impl GitWorktreeSandbox {
 #[async_trait]
 impl Sandbox for GitWorktreeSandbox {
     async fn prepare(&self, task: &WorkItem) -> Result<SandboxHandle> {
+        validate_task_id(&task.id)?;
         std::fs::create_dir_all(&self.worktrees_dir)?;
 
         let branch = task

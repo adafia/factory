@@ -13,7 +13,7 @@ use crate::git;
 use crate::integrator::{GitIntegrator, Integrator};
 use crate::model::{AttemptRecord, AttemptStatus, FactoryEvent, TaskStatus, WorkItem};
 use crate::sandbox::{GitWorktreeSandbox, Sandbox, SandboxHandle};
-use crate::spec::WorkSpec;
+use crate::spec::{WorkSpec, validate_task_id};
 use crate::store::SqliteStore;
 use crate::verifier::{ShellVerifier, Verifier};
 use crate::worker::{CliWorker, Worker, WorkerRequest};
@@ -122,7 +122,8 @@ impl FactoryEngine {
     }
 
     pub fn enqueue(&self, spec: WorkSpec) -> Result<WorkItem> {
-        let item = spec.into_work_item(&self.config);
+        let item = spec.try_into_work_item(&self.config)?;
+        validate_task_id(&item.id)?;
         self.store.insert_task(&item)?;
         self.store.record_event(
             &item.id,

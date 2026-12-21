@@ -8,6 +8,48 @@ use crate::config::{CheckSpec, FactoryConfig};
 use crate::error::{FactoryError, Result};
 use crate::model::{TaskStatus, WorkItem};
 
+const MAX_TASK_ID_LEN: usize = 64;
+
+/// Validates that a task ID is safe for filesystem paths (`.factory/worktrees/<id>`,
+/// `.factory/logs/<id>`) and git branch names (`factory/<id>`).
+///
+/// Valid task IDs must be 1..=64 characters long, start with an ASCII lowercase
+/// letter or digit (`a-z`, `0-9`), and contain only ASCII lowercase letters,
+/// digits, `-`, or `_` (`[a-z0-9][a-z0-9_-]*`).
+pub fn validate_task_id(id: &str) -> Result<()> {
+    if id.is_empty() {
+        return Err(FactoryError::InvalidTaskId(
+            "task ID must not be empty; expected 1..=64 characters matching `[a-z0-9][a-z0-9_-]*`"
+                .to_string(),
+        ));
+    }
+
+    let char_count = id.chars().count();
+    if char_count > MAX_TASK_ID_LEN {
+        return Err(FactoryError::InvalidTaskId(format!(
+            "task ID `{id}` is {char_count} characters long (maximum is {MAX_TASK_ID_LEN})"
+        )));
+    }
+
+    let mut chars = id.chars();
+    let first = chars.next().expect("checked non-empty");
+    if !matches!(first, 'a'..='z' | '0'..='9') {
+        return Err(FactoryError::InvalidTaskId(format!(
+            "task ID `{id}` must start with an ASCII lowercase letter or digit (`a-z`, `0-9`), got {first:?}; expected `[a-z0-9][a-z0-9_-]*`"
+        )));
+    }
+
+    for ch in chars {
+        if !matches!(ch, 'a'..='z' | '0'..='9' | '-' | '_') {
+            return Err(FactoryError::InvalidTaskId(format!(
+                "task ID `{id}` contains invalid character {ch:?}; only ASCII lowercase letters, digits, `-`, and `_` are allowed (`[a-z0-9][a-z0-9_-]*`)"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 /// Parsed task specification (the Intent primitive).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkSpec {
@@ -121,14 +163,21 @@ impl WorkSpec {
         })
     }
 
-    pub fn into_work_item(self, cfg: &FactoryConfig) -> WorkItem {
+    pub fn try_into_work_item(self, cfg: &FactoryConfig) -> Result<WorkItem> {
         let now = Utc::now();
-        let id = self
-            .id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| slugify_id(&self.title));
+        let id = match self.id {
+            Some(explicit) => {
+                validate_task_id(&explicit)?;
+                explicit
+            }
+            None => {
+                let generated = slugify_id(&self.title);
+                validate_task_id(&generated)?;
+                generated
+            }
+        };
 
-        WorkItem {
+        Ok(WorkItem {
             id,
             title: self.title,
             description: self.description,
@@ -153,7 +202,15 @@ impl WorkSpec {
             last_feedback: None,
             created_at: now,
             updated_at: now,
-        }
+        })
+    }
+
+    /// Converts this spec into a `WorkItem`, panicking if an explicit task ID is invalid.
+    ///
+    /// Prefer [`WorkSpec::try_into_work_item`] to handle validation errors cleanly.
+    pub fn into_work_item(self, cfg: &FactoryConfig) -> WorkItem {
+        self.try_into_work_item(cfg)
+            .expect("invalid task ID in WorkSpec::into_work_item")
     }
 }
 
@@ -174,11 +231,13 @@ fn slugify_id(title: &str) -> String {
     }
     let slug = slug.trim_matches('-');
     let short_uuid = &Uuid::new_v4().to_string()[..6];
-    if slug.is_empty() {
+    let id = if slug.is_empty() {
         format!("task-{short_uuid}")
     } else {
         format!("{slug}-{short_uuid}")
-    }
+    };
+    debug_assert!(validate_task_id(&id).is_ok());
+    id
 }
 
 #[cfg(test)]
@@ -210,5 +269,150 @@ Implement a lightweight health endpoint.
         let spec = WorkSpec::parse_markdown(md).unwrap();
         assert_eq!(spec.title, "Fix bug");
         assert_eq!(spec.description, "Handle empty input cleanly.");
+    }
+
+    #[test]
+    fn validate_task_id_accepts_valid_ids() {
+        let max_len = "a".repeat(MAX_TASK_ID_LEN);
+        let valid_ids = [
+            "add-doctor",
+            "a",
+            "0",
+            "task_1-2",
+            "0task_with-dashes_and_99",
+            max_len.as_str(),
+        ];
+
+        for id in valid_ids {
+            assert!(
+                validate_task_id(id).is_ok(),
+                "expected `{id}` to be a valid task ID"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_task_id_rejects_invalid_ids() {
+        let too_long = "a".repeat(MAX_TASK_ID_LEN + 1);
+        let invalid_ids = [
+            "",
+            too_long.as_str(),
+            "../escape",
+            "..",
+            ".",
+            "foo/bar",
+            r"foo\bar",
+            "foo..bar",
+            "UpperCase",
+            "mixedCase",
+            "-leading",
+            "_engine",
+            "_leading",
+            "has space",
+            " leading",
+            "trailing ",
+            "tab\tid",
+            "new\nline",
+            "ref~1",
+            "ref^2",
+            "ref:name",
+            "ref?name",
+            "ref*name",
+            "ref[0]",
+            "ref@{0}",
+            "name.lock",
+            "café",
+        ];
+
+        for id in invalid_ids {
+            let err = validate_task_id(id).expect_err(&format!(
+                "expected `{id}` to be rejected as an invalid task ID"
+            ));
+            assert!(
+                matches!(err, FactoryError::InvalidTaskId(_)),
+                "expected InvalidTaskId for `{id}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slugify_id_always_produces_valid_task_ids() {
+        let long_title = "A Very Long Title ".repeat(10);
+        let titles = [
+            "Add health endpoint",
+            "",
+            "   ",
+            "---",
+            "___engine___",
+            "../escape/path",
+            "UPPER CASE & Symbols!!!",
+            "🚀🔥日本語",
+            long_title.as_str(),
+        ];
+
+        for title in titles {
+            let generated = slugify_id(title);
+            assert!(
+                validate_task_id(&generated).is_ok(),
+                "slugify_id({title:?}) produced invalid task ID `{generated}`"
+            );
+        }
+    }
+
+    #[test]
+    fn try_into_work_item_validates_explicit_id_and_generates_valid_default() {
+        let cfg = FactoryConfig::default();
+
+        let valid_spec = WorkSpec {
+            id: Some("task_1-2".to_string()),
+            title: "Valid task".to_string(),
+            description: String::new(),
+            acceptance_criteria: vec![],
+            base_branch: None,
+            worker: None,
+            depends_on: vec![],
+            max_attempts: None,
+            timeout_secs: None,
+            require_approval: None,
+            holdout_checks: vec![],
+        };
+        let item = valid_spec.try_into_work_item(&cfg).unwrap();
+        assert_eq!(item.id, "task_1-2");
+
+        let generated_spec = WorkSpec {
+            id: None,
+            title: "!!! Non-ASCII 🚀".to_string(),
+            description: String::new(),
+            acceptance_criteria: vec![],
+            base_branch: None,
+            worker: None,
+            depends_on: vec![],
+            max_attempts: None,
+            timeout_secs: None,
+            require_approval: None,
+            holdout_checks: vec![],
+        };
+        let generated_item = generated_spec.try_into_work_item(&cfg).unwrap();
+        assert!(validate_task_id(&generated_item.id).is_ok());
+
+        for bad_id in ["", "   ", "../escape", "_engine", "UpperCase", "-leading"] {
+            let bad_spec = WorkSpec {
+                id: Some(bad_id.to_string()),
+                title: "Bad task".to_string(),
+                description: String::new(),
+                acceptance_criteria: vec![],
+                base_branch: None,
+                worker: None,
+                depends_on: vec![],
+                max_attempts: None,
+                timeout_secs: None,
+                require_approval: None,
+                holdout_checks: vec![],
+            };
+            let err = bad_spec
+                .try_into_work_item(&cfg)
+                .expect_err(&format!("expected `{bad_id}` to fail try_into_work_item"));
+            assert!(matches!(err, FactoryError::InvalidTaskId(_)));
+        }
     }
 }

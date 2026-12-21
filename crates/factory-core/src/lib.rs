@@ -23,7 +23,7 @@ pub use model::{
     VerificationReport, WorkItem,
 };
 pub use sandbox::{GitWorktreeSandbox, Sandbox, SandboxHandle, discover_repo_root};
-pub use spec::WorkSpec;
+pub use spec::{WorkSpec, validate_task_id};
 pub use store::SqliteStore;
 pub use verifier::{ShellVerifier, Verifier};
 pub use worker::{CliWorker, Worker, WorkerOutcome, WorkerRequest};
