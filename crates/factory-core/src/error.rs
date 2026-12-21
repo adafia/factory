@@ -28,6 +28,15 @@ pub enum FactoryError {
     #[error("Invalid task ID: {0}")]
     InvalidTaskId(String),
 
+    #[error("Invalid dependency: {0}")]
+    InvalidDependency(String),
+
+    #[error("Dependency cycle detected: {0}")]
+    DependencyCycle(String),
+
+    #[error("Watch lock error: {0}")]
+    WatchLock(String),
+
     #[error("Task not found: {0}")]
     NotFound(String),
 

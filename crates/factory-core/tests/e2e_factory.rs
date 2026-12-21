@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use factory_core::{
     CheckSpec, FactoryConfig, FactoryEngine, FactoryError, GitWorktreeSandbox, IntegrationMode,
-    Sandbox, TaskStatus, WorkSpec, WorkerKind, WorkerProfile,
+    Sandbox, TaskStatus, WorkSpec, WorkerKind, WorkerProfile, validate_dependency_graph,
 };
 use tempfile::TempDir;
 
@@ -256,23 +257,8 @@ fi
     cfg.save_to_repo(repo.path()).unwrap();
     let engine = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
 
-    // Enqueue dependent task B BEFORE task A to verify DAG scheduling
-    engine
-        .enqueue(WorkSpec {
-            id: Some("step-b".to_string()),
-            title: "Build derived artifact".to_string(),
-            description: "Requires base.txt from step-a".to_string(),
-            acceptance_criteria: vec![],
-            base_branch: None,
-            worker: None,
-            depends_on: vec!["step-a".to_string()],
-            max_attempts: Some(2),
-            timeout_secs: Some(30),
-            require_approval: None,
-            holdout_checks: vec![],
-        })
-        .unwrap();
-
+    // Enqueue upstream task A before dependent task B; drain_queue(2) still verifies
+    // step-b waits for step-a to finish despite concurrency=2.
     engine
         .enqueue(WorkSpec {
             id: Some("step-a".to_string()),
@@ -282,6 +268,22 @@ fi
             base_branch: None,
             worker: None,
             depends_on: vec![],
+            max_attempts: Some(2),
+            timeout_secs: Some(30),
+            require_approval: None,
+            holdout_checks: vec![],
+        })
+        .unwrap();
+
+    engine
+        .enqueue(WorkSpec {
+            id: Some("step-b".to_string()),
+            title: "Build derived artifact".to_string(),
+            description: "Requires base.txt from step-a".to_string(),
+            acceptance_criteria: vec![],
+            base_branch: None,
+            worker: None,
+            depends_on: vec!["step-a".to_string()],
             max_attempts: Some(2),
             timeout_secs: Some(30),
             require_approval: None,
@@ -386,4 +388,329 @@ async fn store_and_sandbox_reject_invalid_task_ids_defense_in_depth() {
 
     assert!(engine.store().list_tasks().unwrap().is_empty());
     assert!(!cfg.worktrees_dir(repo.path()).exists());
+}
+
+fn simple_spec(id: &str, depends_on: Vec<&str>) -> WorkSpec {
+    WorkSpec {
+        id: Some(id.to_string()),
+        title: format!("Task {id}"),
+        description: String::new(),
+        acceptance_criteria: vec![],
+        base_branch: None,
+        worker: None,
+        depends_on: depends_on.into_iter().map(String::from).collect(),
+        max_attempts: Some(1),
+        timeout_secs: Some(30),
+        require_approval: Some(false),
+        holdout_checks: vec![],
+    }
+}
+
+#[tokio::test]
+async fn enqueue_validates_dag_dependencies_and_deduplicates() {
+    let repo = init_temp_git_repo();
+
+    let mut cfg = FactoryConfig::default();
+    cfg.factory.base_branch = "main".to_string();
+    cfg.save_to_repo(repo.path()).unwrap();
+
+    let engine = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
+
+    // 1. Invalid dependency ID rejected
+    let err = engine
+        .enqueue(simple_spec("task-1", vec!["../escape"]))
+        .unwrap_err();
+    assert!(matches!(err, FactoryError::InvalidTaskId(_)));
+    assert!(engine.list_tasks().unwrap().is_empty());
+
+    // 2. Self-dependency rejected
+    let err = engine
+        .enqueue(simple_spec("self-loop", vec!["self-loop"]))
+        .unwrap_err();
+    assert!(matches!(err, FactoryError::InvalidDependency(_)));
+    assert!(engine.list_tasks().unwrap().is_empty());
+
+    // 3. Unknown dependency rejected
+    let err = engine
+        .enqueue(simple_spec("child", vec!["missing-parent"]))
+        .unwrap_err();
+    assert!(matches!(err, FactoryError::InvalidDependency(_)));
+    assert!(engine.list_tasks().unwrap().is_empty());
+
+    // 4. Valid tasks & deduplication preserving order
+    engine.enqueue(simple_spec("step-a", vec![])).unwrap();
+    engine.enqueue(simple_spec("step-b", vec![])).unwrap();
+    let combined = engine
+        .enqueue(simple_spec(
+            "step-c",
+            vec!["step-b", "step-a", "step-b", "step-a"],
+        ))
+        .unwrap();
+    assert_eq!(combined.depends_on, vec!["step-b", "step-a"]);
+    assert_eq!(
+        engine.get_task("step-c").unwrap().depends_on,
+        vec!["step-b", "step-a"]
+    );
+    assert!(engine.validate_dependency_graph().is_ok());
+
+    // 5. Cycle detection during enqueue (seed a forward edge directly into store, then try closing the cycle)
+    let mut seed = simple_spec("cycle-a", vec!["cycle-b"])
+        .try_into_work_item(&cfg)
+        .unwrap();
+    seed.depends_on = vec!["cycle-b".to_string()];
+    engine.store().insert_task(&seed).unwrap();
+
+    let err = engine
+        .enqueue(simple_spec("cycle-b", vec!["cycle-a"]))
+        .unwrap_err();
+    assert!(
+        matches!(err, FactoryError::DependencyCycle(ref msg) if msg.contains("cycle-a") && msg.contains("cycle-b")),
+        "expected DependencyCycle, got {err:?}"
+    );
+    assert!(matches!(
+        engine.get_task("cycle-b"),
+        Err(FactoryError::NotFound(_))
+    ));
+
+    // Also verify validate_dependency_graph helper detects a persisted cycle
+    let seed_b = simple_spec("cycle-b", vec!["cycle-a"])
+        .try_into_work_item(&cfg)
+        .unwrap();
+    engine.store().insert_task(&seed_b).unwrap();
+    assert!(matches!(
+        engine.validate_dependency_graph(),
+        Err(FactoryError::DependencyCycle(_))
+    ));
+    assert!(matches!(
+        validate_dependency_graph(&engine.list_tasks().unwrap()),
+        Err(FactoryError::DependencyCycle(_))
+    ));
+}
+
+#[tokio::test]
+async fn concurrent_run_task_claims_atomically() {
+    let repo = init_temp_git_repo();
+
+    let mut cfg = FactoryConfig::default();
+    cfg.factory.base_branch = "main".to_string();
+    cfg.policy.require_approval = false;
+    cfg.worker.default = "slow-worker".to_string();
+    cfg.worker.profiles.insert(
+        "slow-worker".to_string(),
+        WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("sh".to_string()),
+            args: vec![
+                "-c".to_string(),
+                "sleep 0.2 && echo done > output.txt".to_string(),
+            ],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        },
+    );
+    cfg.save_to_repo(repo.path()).unwrap();
+
+    let engine1 = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
+    let engine2 = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
+
+    engine1.enqueue(simple_spec("single-run", vec![])).unwrap();
+
+    let (r1, r2) = tokio::join!(
+        engine1.run_task("single-run"),
+        engine2.run_task("single-run")
+    );
+
+    let (ok_item, err) = match (r1, r2) {
+        (Ok(item), Err(err)) | (Err(err), Ok(item)) => (item, err),
+        (Ok(_), Ok(_)) => panic!("both concurrent run_task calls succeeded; atomic claim failed"),
+        (Err(e1), Err(e2)) => panic!("both concurrent run_task calls failed: {e1:?}, {e2:?}"),
+    };
+
+    assert_eq!(ok_item.status, TaskStatus::Done);
+    assert_eq!(ok_item.current_attempt, 1);
+    assert!(
+        matches!(err, FactoryError::InvalidTransition { .. }),
+        "expected InvalidTransition for losing contender, got {err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_lockfile_enforces_exclusivity_and_recovers_stale_lock() {
+    let repo = init_temp_git_repo();
+
+    let mut cfg = FactoryConfig::default();
+    cfg.factory.base_branch = "main".to_string();
+    cfg.save_to_repo(repo.path()).unwrap();
+
+    let engine1 = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
+    let engine2 = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
+    let lock_path = cfg.watch_lock_path(repo.path());
+
+    // 1. Live concurrent watch conflict + automatic cleanup on shutdown
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let watch_handle = tokio::spawn({
+        let engine1 = engine1.clone();
+        async move {
+            engine1
+                .watch(1, Duration::from_millis(50), async {
+                    let _ = rx.await;
+                })
+                .await
+        }
+    });
+
+    // Wait briefly for lockfile to appear
+    for _ in 0..40 {
+        if lock_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(lock_path.exists(), "watch should create .factory/watch.lock");
+    let pid_text = std::fs::read_to_string(&lock_path).unwrap();
+    assert_eq!(pid_text.trim(), std::process::id().to_string());
+
+    // Second concurrent watcher must fail cleanly
+    let conflict = engine2
+        .watch(1, Duration::from_millis(50), std::future::pending())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(conflict, FactoryError::WatchLock(ref msg) if msg.contains("already running")),
+        "expected WatchLock conflict error, got {conflict:?}"
+    );
+    assert!(
+        lock_path.exists(),
+        "rejected watcher must not remove active lockfile"
+    );
+
+    // Shut down first watcher -> lockfile removed automatically
+    let _ = tx.send(());
+    watch_handle.await.unwrap().unwrap();
+    assert!(
+        !lock_path.exists(),
+        "watch lockfile should be removed after normal shutdown"
+    );
+
+    // 2. Stale lockfile from dead PID is cleaned up and replaced
+    let mut dead_child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let dead_pid = dead_child.id();
+    let _ = dead_child.wait();
+
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    std::fs::write(&lock_path, format!("{dead_pid}\n")).unwrap();
+
+    engine1
+        .watch(1, Duration::from_millis(20), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        })
+        .await
+        .expect("watch should recover from stale lockfile");
+    assert!(
+        !lock_path.exists(),
+        "recovered watch lockfile should be removed on exit"
+    );
+}
+
+#[tokio::test]
+async fn drain_queue_records_engine_blocked_events_for_failed_and_cancelled_dependencies() {
+    let repo = init_temp_git_repo();
+
+    let mut cfg = FactoryConfig::default();
+    cfg.factory.base_branch = "main".to_string();
+    cfg.policy.require_approval = false;
+    cfg.worker.default = "scripted".to_string();
+
+    let worker_script = r#"
+if [ "$FACTORY_TASK_ID" = "fail-root" ]; then
+  echo "intentional failure" >&2
+  exit 1
+fi
+echo "ok" > "$FACTORY_TASK_ID.txt"
+"#;
+
+    cfg.worker.profiles.insert(
+        "scripted".to_string(),
+        WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("sh".to_string()),
+            args: vec!["-c".to_string(), worker_script.to_string()],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        },
+    );
+    cfg.save_to_repo(repo.path()).unwrap();
+
+    let engine = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
+
+    // Branch 1: fail-root -> blocked-direct -> blocked-transitive
+    engine.enqueue(simple_spec("fail-root", vec![])).unwrap();
+    engine
+        .enqueue(simple_spec("blocked-direct", vec!["fail-root"]))
+        .unwrap();
+    engine
+        .enqueue(simple_spec("blocked-transitive", vec!["blocked-direct"]))
+        .unwrap();
+
+    // Branch 2: cancelled-root -> blocked-by-cancel
+    engine
+        .enqueue(simple_spec("cancelled-root", vec![]))
+        .unwrap();
+    engine.cancel("cancelled-root").await.unwrap();
+    engine
+        .enqueue(simple_spec("blocked-by-cancel", vec!["cancelled-root"]))
+        .unwrap();
+
+    // Branch 3: approval-root (requires approval) -> waiting-on-approval (NOT failed/cancelled)
+    let mut approval_root = simple_spec("approval-root", vec![]);
+    approval_root.require_approval = Some(true);
+    engine.enqueue(approval_root).unwrap();
+    engine
+        .enqueue(simple_spec("waiting-on-approval", vec!["approval-root"]))
+        .unwrap();
+
+    let _completed = engine.drain_queue(2).await.unwrap();
+
+    assert_eq!(engine.get_task("fail-root").unwrap().status, TaskStatus::Failed);
+    assert_eq!(
+        engine.get_task("approval-root").unwrap().status,
+        TaskStatus::AwaitingApproval
+    );
+
+    // Direct dependency failed
+    let direct_events = engine.list_events("blocked-direct").unwrap();
+    assert!(
+        direct_events
+            .iter()
+            .any(|e| e.event_type == "engine.blocked" && e.message.contains("fail-root")),
+        "expected engine.blocked event for blocked-direct, got {direct_events:?}"
+    );
+
+    // Transitive dependency failed
+    let transitive_events = engine.list_events("blocked-transitive").unwrap();
+    assert!(
+        transitive_events
+            .iter()
+            .any(|e| e.event_type == "engine.blocked" && e.message.contains("fail-root")),
+        "expected engine.blocked event for blocked-transitive, got {transitive_events:?}"
+    );
+
+    // Dependency cancelled
+    let cancel_events = engine.list_events("blocked-by-cancel").unwrap();
+    assert!(
+        cancel_events
+            .iter()
+            .any(|e| e.event_type == "engine.blocked" && e.message.contains("cancelled-root")),
+        "expected engine.blocked event for blocked-by-cancel, got {cancel_events:?}"
+    );
+
+    // Waiting on AwaitingApproval should NOT emit engine.blocked
+    let approval_wait_events = engine.list_events("waiting-on-approval").unwrap();
+    assert!(
+        !approval_wait_events
+            .iter()
+            .any(|e| e.event_type == "engine.blocked"),
+        "task waiting on AwaitingApproval should not be marked engine.blocked: {approval_wait_events:?}"
+    );
 }

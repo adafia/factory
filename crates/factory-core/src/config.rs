@@ -69,6 +69,10 @@ impl FactoryConfig {
         self.state_dir(repo_root).join("factory.db")
     }
 
+    pub fn watch_lock_path(&self, repo_root: &Path) -> PathBuf {
+        self.state_dir(repo_root).join("watch.lock")
+    }
+
     pub fn worktrees_dir(&self, repo_root: &Path) -> PathBuf {
         self.state_dir(repo_root).join("worktrees")
     }

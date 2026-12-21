@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,8 +123,43 @@ impl FactoryEngine {
     }
 
     pub fn enqueue(&self, spec: WorkSpec) -> Result<WorkItem> {
-        let item = spec.try_into_work_item(&self.config)?;
+        let mut item = spec.try_into_work_item(&self.config)?;
         validate_task_id(&item.id)?;
+
+        if !item.depends_on.is_empty() {
+            let mut seen = HashSet::new();
+            let mut deduped = Vec::with_capacity(item.depends_on.len());
+            for dep in &item.depends_on {
+                validate_task_id(dep)?;
+                if dep == &item.id {
+                    return Err(FactoryError::InvalidDependency(format!(
+                        "task `{}` cannot depend on itself",
+                        item.id
+                    )));
+                }
+                if seen.insert(dep.as_str()) {
+                    deduped.push(dep.clone());
+                }
+            }
+            item.depends_on = deduped;
+
+            let existing = self.store.list_tasks()?;
+            let existing_ids: HashSet<&str> = existing.iter().map(|t| t.id.as_str()).collect();
+
+            for dep in &item.depends_on {
+                if !existing_ids.contains(dep.as_str()) {
+                    return Err(FactoryError::InvalidDependency(format!(
+                        "task `{}` depends on unknown task `{dep}`",
+                        item.id
+                    )));
+                }
+            }
+
+            let mut candidate_graph = existing;
+            candidate_graph.push(item.clone());
+            validate_dependency_graph(&candidate_graph)?;
+        }
+
         self.store.insert_task(&item)?;
         self.store.record_event(
             &item.id,
@@ -133,6 +169,12 @@ impl FactoryEngine {
             None,
         )?;
         Ok(item)
+    }
+
+    /// Validates the persisted task dependency graph for cycles.
+    pub fn validate_dependency_graph(&self) -> Result<()> {
+        let tasks = self.store.list_tasks()?;
+        validate_dependency_graph(&tasks)
     }
 
     pub fn list_tasks(&self) -> Result<Vec<WorkItem>> {
@@ -160,45 +202,8 @@ impl FactoryEngine {
     /// Runs a single task through the full loop:
     /// Sandbox -> Context -> Worker -> Verification -> (Human Gate) -> Integrator.
     pub async fn run_task(&self, task_id: &str) -> Result<WorkItem> {
-        let task = self.store.get_task(task_id)?;
-        if !matches!(task.status, TaskStatus::Queued | TaskStatus::Preparing) {
-            return Err(FactoryError::InvalidTransition {
-                task_id: task.id,
-                from: task.status.to_string(),
-                to: TaskStatus::Preparing.to_string(),
-            });
-        }
-
-        // Verify dependencies are satisfied
-        if !task.depends_on.is_empty() {
-            let all = self.store.list_tasks()?;
-            let done_ids: HashSet<&str> = all
-                .iter()
-                .filter(|t| t.status == TaskStatus::Done)
-                .map(|t| t.id.as_str())
-                .collect();
-            let unmet: Vec<&String> = task
-                .depends_on
-                .iter()
-                .filter(|d| !done_ids.contains(d.as_str()))
-                .collect();
-            if !unmet.is_empty() {
-                return Err(FactoryError::InvalidTransition {
-                    task_id: task.id,
-                    from: task.status.to_string(),
-                    to: format!(
-                        "blocked on dependencies: {}",
-                        unmet
-                            .iter()
-                            .map(|s| s.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                });
-            }
-        }
-
-        self.execute_claimed_task(task_id).await
+        let task = self.store.claim_task(task_id)?;
+        self.execute_claimed_task(&task.id).await
     }
 
     /// Drains all runnable tasks in dependency order with bounded concurrency.
@@ -261,6 +266,7 @@ impl FactoryEngine {
             }
         }
 
+        self.record_blocked_queued_tasks()?;
         Ok(completed)
     }
 
@@ -269,6 +275,7 @@ impl FactoryEngine {
     where
         F: Future<Output = ()>,
     {
+        let _watch_lock = WatchLock::acquire(self.config.watch_lock_path(&self.repo_root))?;
         let concurrency = concurrency.max(1);
         let _ = self.store.recover_interrupted_tasks()?;
         let mut join_set: JoinSet<(String, Result<WorkItem>)> = JoinSet::new();
@@ -688,6 +695,76 @@ impl FactoryEngine {
         }
     }
 
+    fn record_blocked_queued_tasks(&self) -> Result<()> {
+        let all_tasks = self.store.list_tasks()?;
+        let task_by_id: HashMap<&str, &WorkItem> = all_tasks
+            .iter()
+            .map(|t| (t.id.as_str(), t))
+            .collect();
+
+        for task in &all_tasks {
+            if task.status != TaskStatus::Queued || task.depends_on.is_empty() {
+                continue;
+            }
+
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut queue: VecDeque<&str> = VecDeque::new();
+            let mut blocking: Vec<(&str, TaskStatus)> = Vec::new();
+
+            for dep in &task.depends_on {
+                if visited.insert(dep.as_str()) {
+                    queue.push_back(dep.as_str());
+                }
+            }
+
+            while let Some(dep_id) = queue.pop_front() {
+                if let Some(dep_task) = task_by_id.get(dep_id) {
+                    match dep_task.status {
+                        TaskStatus::Failed | TaskStatus::Cancelled => {
+                            blocking.push((dep_task.id.as_str(), dep_task.status));
+                        }
+                        TaskStatus::Queued => {
+                            for upstream in &dep_task.depends_on {
+                                if visited.insert(upstream.as_str()) {
+                                    queue.push_back(upstream.as_str());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if !blocking.is_empty() {
+                let details = blocking
+                    .iter()
+                    .map(|(dep_id, status)| format!("{dep_id} ({status})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let metadata = serde_json::json!({
+                    "blocking_dependencies": blocking
+                        .iter()
+                        .map(|(dep_id, status)| {
+                            serde_json::json!({
+                                "task_id": dep_id,
+                                "status": status.as_str(),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                self.store.record_event(
+                    &task.id,
+                    None,
+                    "engine.blocked",
+                    &format!("Task `{}` is blocked on dependencies: {details}", task.id),
+                    Some(metadata),
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
     fn sandbox_handle_for(&self, task: &WorkItem) -> Result<SandboxHandle> {
         let branch = task.branch_name.clone().ok_or_else(|| {
             FactoryError::Sandbox(format!("task `{}` has no branch yet", task.id))
@@ -700,5 +777,322 @@ impl FactoryEngine {
             workdir,
             branch,
         })
+    }
+}
+
+/// Validates that the given task dependency graph contains no cycles.
+pub fn validate_dependency_graph(tasks: &[WorkItem]) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VisitState {
+        Unvisited,
+        Visiting,
+        Visited,
+    }
+
+    let mut edges: BTreeMap<&str, &[String]> = BTreeMap::new();
+    for task in tasks {
+        edges.insert(task.id.as_str(), task.depends_on.as_slice());
+    }
+
+    let mut state: HashMap<&str, VisitState> = edges
+        .keys()
+        .map(|&id| (id, VisitState::Unvisited))
+        .collect();
+    let mut stack: Vec<&str> = Vec::new();
+
+    fn dfs<'a>(
+        node: &'a str,
+        edges: &BTreeMap<&'a str, &'a [String]>,
+        state: &mut HashMap<&'a str, VisitState>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<()> {
+        state.insert(node, VisitState::Visiting);
+        stack.push(node);
+
+        if let Some(deps) = edges.get(node) {
+            for dep in *deps {
+                let dep_str = dep.as_str();
+                if dep_str == node {
+                    return Err(FactoryError::DependencyCycle(format!("{node} -> {node}")));
+                }
+                match state.get(dep_str).copied() {
+                    Some(VisitState::Visiting) => {
+                        let start = stack.iter().position(|&id| id == dep_str).unwrap_or(0);
+                        let mut cycle: Vec<&str> = stack[start..].to_vec();
+                        cycle.push(dep_str);
+                        return Err(FactoryError::DependencyCycle(cycle.join(" -> ")));
+                    }
+                    Some(VisitState::Unvisited) => {
+                        dfs(dep_str, edges, state, stack)?;
+                    }
+                    Some(VisitState::Visited) | None => {}
+                }
+            }
+        }
+
+        stack.pop();
+        state.insert(node, VisitState::Visited);
+        Ok(())
+    }
+
+    for &node in edges.keys() {
+        if state.get(node).copied() == Some(VisitState::Unvisited) {
+            dfs(node, &edges, &mut state, &mut stack)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// RAII guard for the exclusive `.factory/watch.lock` file.
+#[derive(Debug)]
+pub struct WatchLock {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl WatchLock {
+    pub fn acquire(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let current_pid = std::process::id();
+        const MAX_ATTEMPTS: usize = 5;
+
+        for _ in 0..MAX_ATTEMPTS {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    if let Err(err) = writeln!(file, "{current_pid}").and_then(|()| file.sync_all())
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(err.into());
+                    }
+                    return Ok(Self {
+                        path,
+                        pid: current_pid,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing_pid = read_lock_pid(&path).or_else(|| {
+                        std::thread::sleep(Duration::from_millis(20));
+                        read_lock_pid(&path)
+                    });
+
+                    if let Some(pid) = existing_pid
+                        && is_pid_alive(pid)
+                    {
+                        return Err(FactoryError::WatchLock(format!(
+                            "another `factory watch` instance is already running (PID {pid}, lockfile: {})",
+                            path.display()
+                        )));
+                    }
+
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        Err(FactoryError::WatchLock(format!(
+            "failed to acquire watch lock at {} after {MAX_ATTEMPTS} attempts",
+            path.display()
+        )))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+impl Drop for WatchLock {
+    fn drop(&mut self) {
+        if read_lock_pid(&self.path) == Some(self.pid) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn read_lock_pid(path: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let pid = raw.trim().parse::<u32>().ok()?;
+    if pid == 0 { None } else { Some(pid) }
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    match std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+    {
+        Ok(output) => {
+            if output.status.success() {
+                return true;
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            stderr.contains("operation not permitted")
+                || stderr.contains("not owner")
+                || stderr.contains("eperm")
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive(pid: u32) -> bool {
+    pid > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+
+    fn make_task(id: &str, depends_on: Vec<&str>) -> WorkItem {
+        let now = Utc::now();
+        WorkItem {
+            id: id.to_string(),
+            title: format!("Task {id}"),
+            description: String::new(),
+            acceptance_criteria: vec![],
+            base_branch: "main".to_string(),
+            worker: None,
+            depends_on: depends_on.into_iter().map(String::from).collect(),
+            max_attempts: 1,
+            timeout_secs: 30,
+            require_approval: Some(false),
+            holdout_checks: vec![],
+            status: TaskStatus::Queued,
+            branch_name: None,
+            worktree_path: None,
+            current_attempt: 0,
+            last_feedback: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_and_reap_dead_pid() -> u32 {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("short-lived child should spawn");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    #[test]
+    fn validate_dependency_graph_accepts_acyclic_graphs() {
+        assert!(validate_dependency_graph(&[]).is_ok());
+
+        let diamond = vec![
+            make_task("a", vec![]),
+            make_task("b", vec!["a"]),
+            make_task("c", vec!["a"]),
+            make_task("d", vec!["b", "c"]),
+        ];
+        assert!(validate_dependency_graph(&diamond).is_ok());
+    }
+
+    #[test]
+    fn validate_dependency_graph_detects_cycles() {
+        let self_cycle = vec![make_task("a", vec!["a"])];
+        let err = validate_dependency_graph(&self_cycle).unwrap_err();
+        assert!(matches!(err, FactoryError::DependencyCycle(ref msg) if msg.contains("a -> a")));
+
+        let two_cycle = vec![make_task("a", vec!["b"]), make_task("b", vec!["a"])];
+        let err = validate_dependency_graph(&two_cycle).unwrap_err();
+        assert!(matches!(err, FactoryError::DependencyCycle(_)));
+
+        let three_cycle_with_prefix = vec![
+            make_task("entry", vec!["a"]),
+            make_task("a", vec!["b"]),
+            make_task("b", vec!["c"]),
+            make_task("c", vec!["a"]),
+        ];
+        let err = validate_dependency_graph(&three_cycle_with_prefix).unwrap_err();
+        match err {
+            FactoryError::DependencyCycle(cycle) => {
+                assert!(cycle.contains("a -> b -> c -> a"), "got cycle: {cycle}");
+                assert!(
+                    !cycle.contains("entry"),
+                    "cycle path should not include non-cycle prefix: {cycle}"
+                );
+            }
+            other => panic!("expected DependencyCycle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn watch_lock_enforces_exclusivity_and_cleans_up_on_drop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock_path = dir.path().join(".factory").join("watch.lock");
+
+        {
+            let lock = WatchLock::acquire(&lock_path).unwrap();
+            assert_eq!(lock.pid(), std::process::id());
+            assert!(lock_path.exists());
+            assert_eq!(read_lock_pid(&lock_path), Some(std::process::id()));
+
+            // Second acquire while held must fail cleanly
+            let err = WatchLock::acquire(&lock_path).unwrap_err();
+            assert!(
+                matches!(err, FactoryError::WatchLock(ref msg) if msg.contains("already running")),
+                "expected WatchLock error, got {err:?}"
+            );
+            // Lockfile must remain untouched
+            assert!(lock_path.exists());
+        }
+
+        // Dropped -> lockfile automatically removed
+        assert!(!lock_path.exists());
+
+        // Re-acquiring succeeds after drop
+        let lock2 = WatchLock::acquire(&lock_path).unwrap();
+        assert!(lock_path.exists());
+        drop(lock2);
+        assert!(!lock_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_lock_recovers_from_stale_dead_pid() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock_path = dir.path().join(".factory").join("watch.lock");
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+
+        let dead_pid = spawn_and_reap_dead_pid();
+        assert!(!is_pid_alive(dead_pid));
+        std::fs::write(&lock_path, format!("{dead_pid}\n")).unwrap();
+
+        let lock = WatchLock::acquire(&lock_path).unwrap();
+        assert_eq!(lock.pid(), std::process::id());
+        assert_eq!(read_lock_pid(&lock_path), Some(std::process::id()));
+
+        drop(lock);
+        assert!(!lock_path.exists());
     }
 }

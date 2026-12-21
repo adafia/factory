@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{FactoryError, Result};
 use crate::model::{
@@ -221,17 +221,88 @@ impl SqliteStore {
         Ok(runnable)
     }
 
+    /// Atomically verifies `id` is `Queued`, checks all `depends_on` tasks are `Done`,
+    /// and transitions `queued -> preparing` in a single guarded SQLite update.
+    pub fn claim_task(&self, id: &str) -> Result<WorkItem> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut task = tx
+            .query_row("SELECT * FROM tasks WHERE id = ?1", params![id], row_to_task)
+            .optional()?
+            .ok_or_else(|| FactoryError::NotFound(id.to_string()))?;
+
+        if task.status != TaskStatus::Queued {
+            return Err(FactoryError::InvalidTransition {
+                task_id: task.id,
+                from: task.status.to_string(),
+                to: TaskStatus::Preparing.to_string(),
+            });
+        }
+
+        if !task.depends_on.is_empty() {
+            let mut unmet = Vec::new();
+            for dep in &task.depends_on {
+                let dep_status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM tasks WHERE id = ?1",
+                        params![dep],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if dep_status.as_deref() != Some(TaskStatus::Done.as_str()) {
+                    unmet.push(dep.as_str());
+                }
+            }
+            if !unmet.is_empty() {
+                return Err(FactoryError::InvalidTransition {
+                    task_id: task.id.clone(),
+                    from: task.status.to_string(),
+                    to: format!("blocked on dependencies: {}", unmet.join(", ")),
+                });
+            }
+        }
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let changed = tx.execute(
+            "UPDATE tasks SET status = 'preparing', updated_at = ?1 WHERE id = ?2 AND status = 'queued'",
+            params![now_str, task.id],
+        )?;
+        if changed != 1 {
+            let current_status = tx
+                .query_row(
+                    "SELECT status FROM tasks WHERE id = ?1",
+                    params![task.id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| "unknown".to_string());
+            return Err(FactoryError::InvalidTransition {
+                task_id: task.id,
+                from: current_status,
+                to: TaskStatus::Preparing.to_string(),
+            });
+        }
+
+        tx.commit()?;
+        task.status = TaskStatus::Preparing;
+        task.updated_at = now;
+        Ok(task)
+    }
+
     /// Atomically claims up to `limit` runnable queued tasks by moving them to `Preparing`.
     pub fn claim_runnable_tasks(&self, limit: usize) -> Result<Vec<WorkItem>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT * FROM tasks ORDER BY created_at ASC")?;
-        let all: Vec<WorkItem> = stmt
-            .query_map([], row_to_task)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(stmt);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let all: Vec<WorkItem> = {
+            let mut stmt = tx.prepare("SELECT * FROM tasks ORDER BY created_at ASC")?;
+            let rows = stmt.query_map([], row_to_task)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
 
         let done_ids: HashSet<String> = all
             .iter()
@@ -253,14 +324,17 @@ impl SqliteStore {
             if !task.depends_on.iter().all(|dep| done_ids.contains(dep)) {
                 continue;
             }
-            conn.execute(
+            let changed = tx.execute(
                 "UPDATE tasks SET status = 'preparing', updated_at = ?1 WHERE id = ?2 AND status = 'queued'",
                 params![now_str, task.id],
             )?;
-            task.status = TaskStatus::Preparing;
-            task.updated_at = now;
-            claimed.push(task);
+            if changed == 1 {
+                task.status = TaskStatus::Preparing;
+                task.updated_at = now;
+                claimed.push(task);
+            }
         }
+        tx.commit()?;
         Ok(claimed)
     }
 
@@ -470,4 +544,117 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactoryEvent> {
         metadata: meta_raw.and_then(|s| serde_json::from_str(&s).ok()),
         created_at: parse_dt(row.get("created_at")?)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use super::*;
+
+    fn make_item(id: &str, depends_on: Vec<&str>) -> WorkItem {
+        let now = Utc::now();
+        WorkItem {
+            id: id.to_string(),
+            title: format!("Task {id}"),
+            description: String::new(),
+            acceptance_criteria: vec![],
+            base_branch: "main".to_string(),
+            worker: None,
+            depends_on: depends_on.into_iter().map(String::from).collect(),
+            max_attempts: 2,
+            timeout_secs: 60,
+            require_approval: Some(false),
+            holdout_checks: vec![],
+            status: TaskStatus::Queued,
+            branch_name: None,
+            worktree_path: None,
+            current_attempt: 0,
+            last_feedback: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn claim_task_enforces_status_and_dependencies() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("factory.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+
+        // Missing task -> NotFound
+        let err = store.claim_task("missing").unwrap_err();
+        assert!(matches!(err, FactoryError::NotFound(_)));
+
+        store.insert_task(&make_item("step-a", vec![])).unwrap();
+        store
+            .insert_task(&make_item("step-b", vec!["step-a"]))
+            .unwrap();
+
+        // Unmet dependency -> InvalidTransition
+        let err = store.claim_task("step-b").unwrap_err();
+        assert!(
+            matches!(err, FactoryError::InvalidTransition { ref to, .. } if to.contains("step-a")),
+            "expected blocked InvalidTransition, got {err:?}"
+        );
+        assert_eq!(store.get_task("step-b").unwrap().status, TaskStatus::Queued);
+
+        // Claim step-a transitions queued -> preparing
+        let claimed = store.claim_task("step-a").unwrap();
+        assert_eq!(claimed.status, TaskStatus::Preparing);
+        assert_eq!(
+            store.get_task("step-a").unwrap().status,
+            TaskStatus::Preparing
+        );
+
+        // Second claim on already-preparing task fails with InvalidTransition
+        let err = store.claim_task("step-a").unwrap_err();
+        assert!(matches!(err, FactoryError::InvalidTransition { .. }));
+
+        // Once step-a is Done, step-b can be claimed
+        store.update_task_status("step-a", TaskStatus::Done).unwrap();
+        let claimed_b = store.claim_task("step-b").unwrap();
+        assert_eq!(claimed_b.status, TaskStatus::Preparing);
+    }
+
+    #[test]
+    fn concurrent_claim_task_allows_only_one_winner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("factory.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        store.insert_task(&make_item("contested", vec![])).unwrap();
+
+        let workers = 6;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::new();
+
+        for _ in 0..workers {
+            let db_path = db_path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                // Separate SqliteStore connections simulate separate OS processes.
+                let conn_store = SqliteStore::open(&db_path).unwrap();
+                barrier.wait();
+                conn_store.claim_task("contested")
+            }));
+        }
+
+        let mut winners = 0;
+        let mut invalid_transitions = 0;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(task) => {
+                    assert_eq!(task.status, TaskStatus::Preparing);
+                    winners += 1;
+                }
+                Err(FactoryError::InvalidTransition { .. }) => {
+                    invalid_transitions += 1;
+                }
+                Err(other) => panic!("unexpected claim_task error: {other:?}"),
+            }
+        }
+
+        assert_eq!(winners, 1, "exactly one contender must claim the task");
+        assert_eq!(invalid_transitions, workers - 1);
+    }
 }
