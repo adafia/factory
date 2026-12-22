@@ -146,8 +146,11 @@ impl Sandbox for GitWorktreeSandbox {
     async fn cleanup(&self, handle: &SandboxHandle, delete_branch: bool) -> Result<()> {
         if handle.workdir.exists() {
             let path_str = handle.workdir.to_string_lossy().to_string();
-            let _ = git::run_git(&self.repo_root, &["worktree", "remove", "--force", &path_str])
-                .await;
+            let _ = git::run_git(
+                &self.repo_root,
+                &["worktree", "remove", "--force", &path_str],
+            )
+            .await;
             if handle.workdir.exists() {
                 let _ = std::fs::remove_dir_all(&handle.workdir);
             }

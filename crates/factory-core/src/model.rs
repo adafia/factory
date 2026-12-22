@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -35,21 +36,6 @@ impl TaskStatus {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "queued" => Some(Self::Queued),
-            "preparing" => Some(Self::Preparing),
-            "running" => Some(Self::Running),
-            "verifying" => Some(Self::Verifying),
-            "awaiting_approval" => Some(Self::AwaitingApproval),
-            "integrating" => Some(Self::Integrating),
-            "done" => Some(Self::Done),
-            "failed" => Some(Self::Failed),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
-        }
-    }
-
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Done | Self::Failed | Self::Cancelled)
     }
@@ -59,6 +45,25 @@ impl TaskStatus {
             self,
             Self::Preparing | Self::Running | Self::Verifying | Self::Integrating
         )
+    }
+}
+
+impl FromStr for TaskStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "preparing" => Ok(Self::Preparing),
+            "running" => Ok(Self::Running),
+            "verifying" => Ok(Self::Verifying),
+            "awaiting_approval" => Ok(Self::AwaitingApproval),
+            "integrating" => Ok(Self::Integrating),
+            "done" => Ok(Self::Done),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(format!("unknown task status: {other}")),
+        }
     }
 }
 
@@ -108,14 +113,18 @@ impl AttemptStatus {
             Self::Rejected => "rejected",
         }
     }
+}
 
-    pub fn from_str(s: &str) -> Option<Self> {
+impl FromStr for AttemptStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "running" => Some(Self::Running),
-            "passed" => Some(Self::Passed),
-            "failed" => Some(Self::Failed),
-            "rejected" => Some(Self::Rejected),
-            _ => None,
+            "running" => Ok(Self::Running),
+            "passed" => Ok(Self::Passed),
+            "failed" => Ok(Self::Failed),
+            "rejected" => Ok(Self::Rejected),
+            other => Err(format!("unknown attempt status: {other}")),
         }
     }
 }

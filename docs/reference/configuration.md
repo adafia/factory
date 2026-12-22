@@ -89,13 +89,13 @@ Three formats are supported by `factory add <file>`:
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `id` | string | No | Unique task ID (auto-slugged + 6-char UUID if omitted). |
+| `id` | string | No | Unique task ID (`1..=64` chars matching `[a-z0-9][a-z0-9_-]*`; auto-slugged + 6-char UUID if omitted). |
 | `title` | string | Yes | Concise task title. |
 | `description` | string | No | Detailed requirements (Markdown body in frontmatter format). |
 | `acceptance_criteria` | list[string] | No | Bullet list injected into worker prompt. |
 | `base_branch` | string | No | Overrides `factory.base_branch`. |
 | `worker` | string | No | Overrides `worker.default`. |
-| `depends_on` | list[string] | No | Task IDs that must be `done` before this task runs. |
+| `depends_on` | list[string] | No | Existing task IDs that must reach `done` first. Validated on enqueue (no self-deps, unknown IDs, or cycles; deduplicated preserving order). |
 | `max_attempts` | integer | No | Overrides `factory.default_max_attempts`. |
 | `timeout_secs` | integer | No | Overrides `factory.default_timeout_secs`. |
 | `require_approval` | bool | No | Overrides `policy.require_approval`. |

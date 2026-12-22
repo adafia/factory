@@ -6,8 +6,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use factory_core::{
-    CheckSpec, CliWorker, FactoryConfig, FactoryError, ShellVerifier, Verifier, WorkItem,
-    WorkSpec, Worker, WorkerKind, WorkerProfile, WorkerRequest,
+    CheckSpec, CliWorker, FactoryConfig, FactoryError, ShellVerifier, Verifier, WorkItem, WorkSpec,
+    Worker, WorkerKind, WorkerProfile, WorkerRequest,
 };
 use tempfile::TempDir;
 

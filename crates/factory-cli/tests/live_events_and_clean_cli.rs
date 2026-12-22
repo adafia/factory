@@ -193,14 +193,7 @@ fn cli_watch_streams_live_events_and_quiet_suppresses_them() {
     let run_watch_for_task = |task_id: &str, quiet: bool| -> String {
         let add = run_factory(
             repo.path(),
-            &[
-                "add",
-                "--id",
-                task_id,
-                "--title",
-                task_id,
-                "--auto-approve",
-            ],
+            &["add", "--id", task_id, "--title", task_id, "--auto-approve"],
         );
         assert!(add.status.success());
 
@@ -283,7 +276,11 @@ fn cli_clean_dry_run_real_cleanup_all_logs_and_json() {
         .status
         .success()
     );
-    assert!(run_factory(repo.path(), &["run", "done-task", "-q"]).status.success());
+    assert!(
+        run_factory(repo.path(), &["run", "done-task", "-q"])
+            .status
+            .success()
+    );
 
     // 2. AwaitingApproval task (active -> must NOT be removed)
     assert!(
@@ -318,7 +315,11 @@ fn cli_clean_dry_run_real_cleanup_all_logs_and_json() {
         .status
         .success()
     );
-    assert!(run_factory(repo.path(), &["run", "fail-task", "-q"]).status.success());
+    assert!(
+        run_factory(repo.path(), &["run", "fail-task", "-q"])
+            .status
+            .success()
+    );
 
     // 4. Orphaned worktree + orphaned log dir
     let canon_repo = repo.path().canonicalize().unwrap();
@@ -341,7 +342,11 @@ fn cli_clean_dry_run_real_cleanup_all_logs_and_json() {
         serde_json::from_slice(&dry_json_out.stdout).expect("valid CleanReport JSON");
     assert!(dry_report.dry_run);
     assert_eq!(dry_report.removed_worktrees.len(), 2);
-    assert!(dry_report.removed_worktrees.contains(&wt_dir.join("done-task")));
+    assert!(
+        dry_report
+            .removed_worktrees
+            .contains(&wt_dir.join("done-task"))
+    );
     assert!(dry_report.removed_worktrees.contains(&orphan_wt));
     assert!(dry_report.removed_logs.is_empty());
     assert_eq!(
@@ -399,7 +404,11 @@ fn cli_clean_dry_run_real_cleanup_all_logs_and_json() {
     assert!(!logs_report.dry_run);
     assert!(logs_report.removed_worktrees.is_empty());
     assert_eq!(logs_report.removed_logs.len(), 2);
-    assert!(logs_report.removed_logs.contains(&logs_dir.join("done-task")));
+    assert!(
+        logs_report
+            .removed_logs
+            .contains(&logs_dir.join("done-task"))
+    );
     assert!(logs_report.removed_logs.contains(&orphan_log));
     assert_eq!(
         logs_report.skipped_active,

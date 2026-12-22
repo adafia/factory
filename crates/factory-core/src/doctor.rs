@@ -201,7 +201,10 @@ async fn check_git_repository(repo_root: &Path) -> (bool, DoctorCheck) {
             false,
             DoctorCheck::fail(
                 name,
-                format!("{} is not a valid git repository ({e})", repo_root.display()),
+                format!(
+                    "{} is not a valid git repository ({e})",
+                    repo_root.display()
+                ),
             ),
         ),
     }
@@ -343,10 +346,7 @@ fn check_default_worker(repo_root: &Path, cfg: Option<&FactoryConfig>) -> Doctor
     match resolve_executable(bin, repo_root) {
         Some(path) => DoctorCheck::pass(
             name,
-            format!(
-                "profile `{profile_name}` -> `{bin}` ({})",
-                path.display()
-            ),
+            format!("profile `{profile_name}` -> `{bin}` ({})", path.display()),
         ),
         None => DoctorCheck::fail(
             name,
@@ -468,7 +468,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         git(dir.path(), &["init", "-b", "main"]);
         git(dir.path(), &["config", "user.name", "Doctor Test"]);
-        git(dir.path(), &["config", "user.email", "doctor@factory.local"]);
+        git(
+            dir.path(),
+            &["config", "user.email", "doctor@factory.local"],
+        );
         std::fs::write(dir.path().join("README.md"), "# Test\n").unwrap();
         std::fs::write(dir.path().join(".gitignore"), "/.factory\n").unwrap();
         git(dir.path(), &["add", "."]);
@@ -515,11 +518,26 @@ mod tests {
         // Before DB exists -> state_store emits Warn, overall report still passes
         let report = run_doctor(repo.path()).await;
         assert!(report.passed, "expected healthy report to pass: {report:?}");
-        assert_eq!(find_check(&report, "git_repository").status, DoctorStatus::Pass);
-        assert_eq!(find_check(&report, "configuration").status, DoctorStatus::Pass);
-        assert_eq!(find_check(&report, "base_branch").status, DoctorStatus::Pass);
-        assert_eq!(find_check(&report, "state_store").status, DoctorStatus::Warn);
-        assert_eq!(find_check(&report, "default_worker").status, DoctorStatus::Pass);
+        assert_eq!(
+            find_check(&report, "git_repository").status,
+            DoctorStatus::Pass
+        );
+        assert_eq!(
+            find_check(&report, "configuration").status,
+            DoctorStatus::Pass
+        );
+        assert_eq!(
+            find_check(&report, "base_branch").status,
+            DoctorStatus::Pass
+        );
+        assert_eq!(
+            find_check(&report, "state_store").status,
+            DoctorStatus::Warn
+        );
+        assert_eq!(
+            find_check(&report, "default_worker").status,
+            DoctorStatus::Pass
+        );
         assert_eq!(
             find_check(&report, "verification_checks").status,
             DoctorStatus::Pass
@@ -531,7 +549,10 @@ mod tests {
         let _store = SqliteStore::open(&cfg.db_path(repo.path())).unwrap();
         let report2 = run_doctor(repo.path()).await;
         assert!(report2.passed);
-        assert_eq!(find_check(&report2, "state_store").status, DoctorStatus::Pass);
+        assert_eq!(
+            find_check(&report2, "state_store").status,
+            DoctorStatus::Pass
+        );
         assert_eq!(report2.fail_count(), 0);
         assert_eq!(report2.warn_count(), 0);
     }
@@ -545,8 +566,14 @@ mod tests {
 
         let report = run_doctor(repo.path()).await;
         assert!(!report.passed);
-        assert_eq!(find_check(&report, "base_branch").status, DoctorStatus::Fail);
-        assert_eq!(find_check(&report, "default_worker").status, DoctorStatus::Pass);
+        assert_eq!(
+            find_check(&report, "base_branch").status,
+            DoctorStatus::Fail
+        );
+        assert_eq!(
+            find_check(&report, "default_worker").status,
+            DoctorStatus::Pass
+        );
     }
 
     #[tokio::test]
@@ -571,7 +598,10 @@ mod tests {
             find_check(&report, "default_worker").status,
             DoctorStatus::Fail
         );
-        assert_eq!(find_check(&report, "base_branch").status, DoctorStatus::Pass);
+        assert_eq!(
+            find_check(&report, "base_branch").status,
+            DoctorStatus::Pass
+        );
     }
 
     #[tokio::test]
@@ -587,12 +617,18 @@ mod tests {
             find_check(&report, "configuration").status,
             DoctorStatus::Fail
         );
-        assert_eq!(find_check(&report, "base_branch").status, DoctorStatus::Fail);
+        assert_eq!(
+            find_check(&report, "base_branch").status,
+            DoctorStatus::Fail
+        );
         assert_eq!(
             find_check(&report, "default_worker").status,
             DoctorStatus::Fail
         );
-        assert_eq!(find_check(&report, "state_store").status, DoctorStatus::Warn);
+        assert_eq!(
+            find_check(&report, "state_store").status,
+            DoctorStatus::Warn
+        );
         assert_eq!(
             find_check(&report, "verification_checks").status,
             DoctorStatus::Warn
@@ -634,7 +670,10 @@ mod tests {
 
         let report = run_doctor(repo.path()).await;
         assert!(!report.passed);
-        assert_eq!(find_check(&report, "state_store").status, DoctorStatus::Fail);
+        assert_eq!(
+            find_check(&report, "state_store").status,
+            DoctorStatus::Fail
+        );
     }
 
     #[cfg(unix)]

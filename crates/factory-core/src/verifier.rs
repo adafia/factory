@@ -82,7 +82,10 @@ impl ShellVerifier {
                 passed: false,
                 exit_code: None,
                 stdout: String::new(),
-                stderr: format!("check `{}` timed out after {}s", spec.name, spec.timeout_secs),
+                stderr: format!(
+                    "check `{}` timed out after {}s",
+                    spec.name, spec.timeout_secs
+                ),
                 duration_ms: start.elapsed().as_millis() as u64,
             },
         }

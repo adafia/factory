@@ -32,12 +32,12 @@ impl ContextAssembler {
         let mut steering_sections = Vec::new();
         for rel in &self.settings.steering_files {
             let path = worktree.join(rel);
-            if path.is_file() {
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    let trimmed = content.trim();
-                    if !trimmed.is_empty() {
-                        steering_sections.push((rel.clone(), trimmed.to_string()));
-                    }
+            if path.is_file()
+                && let Ok(content) = std::fs::read_to_string(&path)
+            {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    steering_sections.push((rel.clone(), trimmed.to_string()));
                 }
             }
         }

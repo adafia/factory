@@ -39,7 +39,12 @@ pub async fn current_branch(repo_root: &Path) -> Result<String> {
 
 pub async fn branch_exists(repo_root: &Path, branch: &str) -> Result<bool> {
     let status = Command::new("git")
-        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
         .current_dir(repo_root)
         .status()
         .await?;
@@ -73,7 +78,11 @@ pub async fn diff_against_base(worktree: &Path, base_branch: &str) -> Result<Str
 }
 
 pub async fn diff_stat(worktree: &Path, base_branch: &str) -> Result<String> {
-    let out = run_git(worktree, &["diff", "--stat", &format!("{base_branch}...HEAD")]).await?;
+    let out = run_git(
+        worktree,
+        &["diff", "--stat", &format!("{base_branch}...HEAD")],
+    )
+    .await?;
     Ok(out.stdout)
 }
 

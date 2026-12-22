@@ -52,6 +52,7 @@ Each execution of a worker creates an `AttemptRecord` with status `running`, fin
 ```text
 .factory/
 ├── factory.db                  # SQLite database (WAL mode, foreign keys ON)
+├── watch.lock                  # Exclusive PID lockfile while `factory watch` is active
 ├── holdouts/                   # Hidden holdout verification scripts/fixtures
 ├── worktrees/
 │   └── <task-id>/              # Isolated git worktree on branch factory/<task-id>
@@ -70,7 +71,7 @@ Managed in `crates/factory-core/src/store.rs` with automatic schema creation on 
 ### `tasks`
 Stores one row per `WorkItem` (`id`, `title`, `description`, `acceptance_criteria_json`, `base_branch`, `worker`, `depends_on_json`, `max_attempts`, `timeout_secs`, `require_approval`, `holdout_checks_json`, `status`, `branch_name`, `worktree_path`, `current_attempt`, `last_feedback`, `created_at`, `updated_at`).
 
-Runnable tasks are claimed atomically inside a mutex-guarded check (`claim_runnable_tasks`) that verifies every `depends_on` ID has `status = 'done'` and transitions `queued → preparing` before spawning async work.
+Runnable tasks are claimed atomically inside mutex-guarded updates (`claim_runnable_tasks` for queue draining/watching and `claim_task` for single-task `factory run <id>`) that verify `status = 'queued'` and every `depends_on` ID has `status = 'done'` before transitioning `queued → preparing`.
 
 ### `attempts`
 Stores one row per worker attempt (`id`, `task_id`, `attempt_num`, `worker_name`, `status`, `worker_exit_code`, `log_path`, `verification_json`, `summary`, `started_at`, `finished_at`).
@@ -80,7 +81,7 @@ Append-only telemetry ledger (`id`, `task_id`, `attempt_num`, `event_type`, `mes
 
 Common `event_type` values:
 - `task.queued`, `task.retried`, `task.cancelled`, `task.done`, `task.failed`, `task.error`
-- `engine.recover`
+- `engine.recover`, `engine.blocked`
 - `sandbox.ready`, `sandbox.failed`
 - `worker.started`, `worker.completed`, `worker.failed`
 - `verification.passed`, `verification.failed`

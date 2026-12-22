@@ -305,7 +305,12 @@ impl FactoryEngine {
     }
 
     /// Runs a continuous daemon loop dispatching runnable tasks until `shutdown` resolves.
-    pub async fn watch<F>(&self, concurrency: usize, poll_interval: Duration, shutdown: F) -> Result<()>
+    pub async fn watch<F>(
+        &self,
+        concurrency: usize,
+        poll_interval: Duration,
+        shutdown: F,
+    ) -> Result<()>
     where
         F: Future<Output = ()>,
     {
@@ -503,9 +508,8 @@ impl FactoryEngine {
             )?;
 
             // 2. Resolve Worker & Assemble Context
-            let (worker_name, worker_profile) = self
-                .config
-                .resolve_worker_profile(task.worker.as_deref())?;
+            let (worker_name, worker_profile) =
+                self.config.resolve_worker_profile(task.worker.as_deref())?;
             let worker = CliWorker::new(worker_name.clone(), worker_profile);
             let prompt = self
                 .context
@@ -525,7 +529,11 @@ impl FactoryEngine {
                 task_id,
                 Some(attempt_num),
                 "worker.started",
-                &format!("Started worker `{}` (attempt {attempt_num}/{})", worker.name(), task.max_attempts),
+                &format!(
+                    "Started worker `{}` (attempt {attempt_num}/{})",
+                    worker.name(),
+                    task.max_attempts
+                ),
                 None,
             )?;
 
@@ -551,13 +559,7 @@ impl FactoryEngine {
                         Some(&msg),
                     )?;
                     self.store.set_task_feedback(task_id, Some(&msg))?;
-                    self.record_event(
-                        task_id,
-                        Some(attempt_num),
-                        "worker.failed",
-                        &msg,
-                        None,
-                    )?;
+                    self.record_event(task_id, Some(attempt_num), "worker.failed", &msg, None)?;
                     if attempt_num < task.max_attempts {
                         continue;
                     }
@@ -616,7 +618,10 @@ impl FactoryEngine {
             // Commit any uncommitted edits so verification & diffs snapshot a clean commit
             let _ = git::commit_all_if_dirty(
                 &handle.workdir,
-                &format!("factory({}): attempt {} - {}", task.id, attempt_num, task.title),
+                &format!(
+                    "factory({}): attempt {} - {}",
+                    task.id, attempt_num, task.title
+                ),
             )
             .await;
 
@@ -692,11 +697,7 @@ impl FactoryEngine {
         }
     }
 
-    async fn integrate_task(
-        &self,
-        task: &WorkItem,
-        handle: &SandboxHandle,
-    ) -> Result<WorkItem> {
+    async fn integrate_task(&self, task: &WorkItem, handle: &SandboxHandle) -> Result<WorkItem> {
         self.store
             .update_task_status(&task.id, TaskStatus::Integrating)?;
         match self
@@ -706,12 +707,11 @@ impl FactoryEngine {
         {
             Ok(outcome) => {
                 if self.config.integration.cleanup_worktree {
-                    let delete_branch =
-                        outcome.merged && self.config.integration.mode == IntegrationMode::LocalMerge;
+                    let delete_branch = outcome.merged
+                        && self.config.integration.mode == IntegrationMode::LocalMerge;
                     let _ = self.sandbox.cleanup(handle, delete_branch).await;
                 }
-                self.store
-                    .update_task_status(&task.id, TaskStatus::Done)?;
+                self.store.update_task_status(&task.id, TaskStatus::Done)?;
                 self.record_event(
                     &task.id,
                     Some(task.current_attempt),
@@ -740,10 +740,8 @@ impl FactoryEngine {
 
     fn record_blocked_queued_tasks(&self) -> Result<()> {
         let all_tasks = self.store.list_tasks()?;
-        let task_by_id: HashMap<&str, &WorkItem> = all_tasks
-            .iter()
-            .map(|t| (t.id.as_str(), t))
-            .collect();
+        let task_by_id: HashMap<&str, &WorkItem> =
+            all_tasks.iter().map(|t| (t.id.as_str(), t)).collect();
 
         for task in &all_tasks {
             if task.status != TaskStatus::Queued || task.depends_on.is_empty() {

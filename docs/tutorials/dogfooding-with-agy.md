@@ -1,10 +1,10 @@
 # Tutorial: Dogfooding `factory` on Itself with `agy`
 
-This repository is already configured to build new features onto **itself** using `factory` and the local Antigravity CLI (`agy`). This walkthrough catches you up on what is currently set up and how to complete (or repeat) a dogfooding cycle.
+This repository is configured to build new features onto **itself** using `factory` and the local Antigravity CLI (`agy`). Features such as `factory doctor`, strict task ID validation, process-group timeout cleanup, DAG/lock hardening, live progress streaming, and `factory clean` were all built and verified through this exact workflow.
 
 ## How This Repository Is Wired Up
 
-Four files connect the primitives for dogfooding:
+Four pieces connect the primitives for dogfooding:
 
 1. **Repo memory (`AGENTS.md`)** — Describes the two-crate architecture (`factory-core` + `factory-cli`), error-handling conventions, and testing rules. `ContextAssembler` injects this into every worker prompt automatically.
 2. **Factory config (`factory.toml`)** — Sets:
@@ -12,59 +12,66 @@ Four files connect the primitives for dogfooding:
    - Repo check `cargo-test` (`cargo test --offline`).
    - `integration.mode = "local_merge"` with rebase and post-rebase re-verification enabled.
    - `policy.require_approval = true` so every change waits for your review before merging into `main`.
-3. **Task specification (`specs/add-doctor.md`)** — Declares the goal, acceptance criteria, and a holdout check for adding a `factory doctor` preflight command.
-4. **Hidden holdout test (`.factory/holdouts/check_doctor.sh`)** — Lives inside `.factory/` (which is gitignored and never exposed to the worker). After `agy` finishes, the verifier builds the candidate binary and tests `factory doctor`, `factory doctor --json`, and non-zero exit behavior on a broken config.
+3. **Task specifications (`specs/*.md`)** — Declare goals, dependencies (`depends_on`), acceptance criteria, and holdout checks.
+4. **Hidden holdout tests (`.factory/holdouts/*.sh`)** — Live inside `.factory/` (which is gitignored and never exposed to the worker). After `agy` finishes, the verifier runs these independent checks against the candidate worktree.
 
-## Step 1: Check Current Queue State
+## Step 1: Run Preflight Diagnostics
 
-From the root of `software-factory`:
-
-```bash
-./target/debug/factory status
-./target/debug/factory inspect add-doctor
-```
-
-You will see `add-doctor` is currently in `awaiting_approval` after passing `2/2` checks (`cargo-test` and `doctor-acceptance`) on attempt `1/3`.
-
-## Step 2: Review What the Factory Produced
-
-Inspect the exact code diff and the worker + verifier trace:
-
-```bash
-./target/debug/factory diff add-doctor
-./target/debug/factory logs add-doctor
-```
-
-## Step 3: Approve (or Reject with Feedback)
-
-- **If the diff looks good**, approve and integrate it into `main`:
-  ```bash
-  ./target/debug/factory approve add-doctor
-  ```
-  `factory` will rebase `factory/add-doctor` onto `main`, re-run both checks, fast-forward merge into `main`, and remove `.factory/worktrees/add-doctor`.
-
-- **If you want changes**, reject with concrete feedback:
-  ```bash
-  ./target/debug/factory reject add-doctor --feedback "Include git version in the git_repository check"
-  ./target/debug/factory run add-doctor
-  ```
-  `factory` re-queues the task, injects your feedback into the next prompt, and runs `agy` again in the same worktree.
-
-## Step 4: Rebuild and Try the New Feature
-
-Once approved and merged into `main`, rebuild the binary so `main`'s new `factory doctor` command is active:
+Build the CLI and verify the repository and `agy` worker are healthy:
 
 ```bash
 cargo build --offline
 ./target/debug/factory doctor
-./target/debug/factory doctor --json
 ```
 
-## Step 5: Queue the Next Self-Improvement
+All 6 checks (`git_repository`, `configuration`, `base_branch`, `state_store`, `default_worker`, `verification_checks`) should report `PASS`.
 
-To keep dogfooding, create a new spec under `specs/` (see [Write Specs, Dependencies, and Holdout Checks](../how-to/write-specs-and-holdouts.md)), commit it, and run:
+## Step 2: Author a Spec and Optional Holdout Check
+
+Create a new spec under `specs/` (see [Write Specs, Dependencies, and Holdout Checks](../how-to/write-specs-and-holdouts.md)) and, if desired, a matching hidden verification script under `.factory/holdouts/`:
+
+```bash
+git add specs/your-next-feature.md
+git commit -m "Add spec for your-next-feature"
+```
+
+## Step 3: Enqueue and Run
 
 ```bash
 ./target/debug/factory add specs/your-next-feature.md
-./target/debug/factory run
+./target/debug/factory run --concurrency 2
+```
+
+As tasks execute, `factory` streams live timestamped phase transitions to stderr (`sandbox.ready` → `worker.started` → `worker.completed` → `verification.passed` → `gate.awaiting_approval`). Pass `--quiet` to suppress live lines.
+
+## Step 4: Inspect and Pass the Human Gate
+
+Review the candidate diff, event log, and verification report:
+
+```bash
+./target/debug/factory inspect <task-id>
+./target/debug/factory diff <task-id>
+./target/debug/factory logs <task-id>
+```
+
+- **Approve and integrate into `main`**:
+  ```bash
+  ./target/debug/factory approve <task-id>
+  ```
+  `factory` rebases `factory/<task-id>` onto `main`, re-verifies all repo and holdout checks on the rebased tip, fast-forward merges into `main`, and removes the worktree.
+
+- **Or reject with concrete feedback**:
+  ```bash
+  ./target/debug/factory reject <task-id> --feedback "Move helper into factory-core and add a unit test"
+  ./target/debug/factory run <task-id>
+  ```
+
+## Step 5: Rebuild and Clean Up
+
+After approving, rebuild `factory` so the newly merged feature is active on `main`, and preview cleanup if desired:
+
+```bash
+cargo build --offline
+cargo test --offline
+./target/debug/factory clean --dry-run
 ```

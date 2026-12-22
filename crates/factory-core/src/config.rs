@@ -7,7 +7,7 @@ use crate::error::{FactoryError, Result};
 
 pub const DEFAULT_CONFIG_FILENAME: &str = "factory.toml";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FactoryConfig {
     #[serde(default)]
     pub factory: CoreSettings,
@@ -21,19 +21,6 @@ pub struct FactoryConfig {
     pub integration: IntegrationSettings,
     #[serde(default)]
     pub policy: PolicySettings,
-}
-
-impl Default for FactoryConfig {
-    fn default() -> Self {
-        Self {
-            factory: CoreSettings::default(),
-            context: ContextSettings::default(),
-            worker: WorkerSettings::default(),
-            verification: VerificationSettings::default(),
-            integration: IntegrationSettings::default(),
-            policy: PolicySettings::default(),
-        }
-    }
 }
 
 impl FactoryConfig {
@@ -89,7 +76,10 @@ impl FactoryConfig {
         }
     }
 
-    pub fn resolve_worker_profile(&self, requested: Option<&str>) -> Result<(String, WorkerProfile)> {
+    pub fn resolve_worker_profile(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<(String, WorkerProfile)> {
         let name = requested
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.worker.default)

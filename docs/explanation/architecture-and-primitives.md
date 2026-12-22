@@ -20,15 +20,15 @@ The repository is split into two Rust crates (edition 2024):
 
 | # | Primitive | Role | Trait / Type | File |
 |---|---|---|---|---|
-| 1 | **Specification (Intent)** | Structured description of *what* must be true | `WorkSpec`, `WorkItem` | `crates/factory-core/src/spec.rs`, `model.rs` |
+| 1 | **Specification (Intent)** | Structured description of *what* must be true + ID validation | `WorkSpec`, `WorkItem`, `validate_task_id` | `crates/factory-core/src/spec.rs`, `model.rs` |
 | 2 | **Context & Memory** | Curated steering rules + spec + retry feedback | `ContextAssembler` | `crates/factory-core/src/context.rs` |
 | 3 | **Sandbox** | Isolated, reproducible execution environment | `Sandbox` trait, `GitWorktreeSandbox` | `crates/factory-core/src/sandbox.rs` |
-| 4 | **Worker** | Coding loop that mutates code inside a sandbox | `Worker` trait, `CliWorker` | `crates/factory-core/src/worker.rs` |
-| 5 | **Verification Oracle** | Independent checks (repo + hidden holdouts) | `Verifier` trait, `ShellVerifier` | `crates/factory-core/src/verifier.rs` |
-| 6 | **Orchestrator** | State machine, DAG scheduling, retries, budgets | `FactoryEngine`, `SqliteStore` | `crates/factory-core/src/engine.rs`, `store.rs` |
+| 4 | **Worker** | Coding loop inside a sandbox with process-group timeouts | `Worker` trait, `CliWorker` | `crates/factory-core/src/worker.rs`, `process.rs` |
+| 5 | **Verification Oracle** | Independent checks (repo + hidden holdouts) | `Verifier` trait, `ShellVerifier` | `crates/factory-core/src/verifier.rs`, `process.rs` |
+| 6 | **Orchestrator** | State machine, validated DAG, atomic claiming, watch lock, retries | `FactoryEngine`, `SqliteStore` | `crates/factory-core/src/engine.rs`, `store.rs` |
 | 7 | **Integrator** | Rebase, post-rebase re-verify, mainline merge | `Integrator` trait, `GitIntegrator` | `crates/factory-core/src/integrator.rs` |
 | 8 | **Governance & Human Gates** | Policy checkpoints (`approve` / `reject`) | `PolicySettings` | `crates/factory-core/src/config.rs`, `engine.rs` |
-| 9 | **Telemetry & Feedback** | Event ledger, attempt reports, raw logs | `FactoryEvent`, `AttemptRecord` | `crates/factory-core/src/store.rs`, `model.rs` |
+| 9 | **Telemetry & Ops** | Event ledger, live listeners, `doctor`, safe `clean` | `FactoryEvent`, `AttemptRecord`, `DoctorReport`, `CleanReport` | `crates/factory-core/src/store.rs`, `doctor.rs`, `clean.rs` |
 
 ## The Closed Execution Loop
 

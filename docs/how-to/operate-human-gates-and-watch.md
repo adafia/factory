@@ -1,6 +1,36 @@
-# How-To: Operate Human Gates, Retries, and the Watch Daemon
+# How-To: Operate Human Gates, Watch Daemon, Diagnostics & Cleanup
 
-This guide covers day-to-day operation of a running factory: reviewing output, looping feedback back to workers, recovering from failures, and running continuously.
+This guide covers day-to-day operation of a running factory: preflight checks, live monitoring, reviewing output, looping feedback back to workers, housekeeping, and running continuously.
+
+## Verify Your Setup with `factory doctor`
+
+Before starting a run (or when troubleshooting), run preflight diagnostics:
+
+```bash
+factory doctor
+factory doctor --json
+```
+
+`doctor` checks your Git repository & working tree, `factory.toml` validity, `base_branch` existence, SQLite state store health, default worker binary availability on `PATH`, and configured verification checks. It exits non-zero if any required check fails.
+
+## Monitor Live Progress (or Suppress Output)
+
+By default, `factory run` and `factory watch` stream timestamped lifecycle events to `stderr`:
+
+```text
+[02:46:37] [my-task] sandbox.ready: Prepared worktree ...
+[02:46:37] [my-task] worker.started: Started worker `agy` (attempt 1/3)
+[02:51:56] [my-task] worker.completed: Worker `agy` completed in 318747ms
+[02:52:06] [my-task] verification.passed: verification passed (2/2 checks)
+[02:52:06] [my-task] gate.awaiting_approval: All verification checks passed; waiting for human approval
+```
+
+Pass `--quiet` / `-q` to silence stderr progress lines in scripts:
+
+```bash
+factory run --quiet
+factory watch --concurrency 2 --quiet
+```
 
 ## Review and Approve a Task at the Human Gate
 
@@ -54,6 +84,24 @@ If a task hits `failed` (for example, after exhausting attempts or hitting a reb
    factory cancel <task-id>
    ```
 
+## Clean Up Stale Worktrees and Logs
+
+Preview what would be removed without touching disk:
+
+```bash
+factory clean --dry-run
+factory clean --dry-run --all-logs --json
+```
+
+Run cleanup:
+
+```bash
+factory clean            # removes worktrees for done, cancelled, or unknown tasks + git worktree prune
+factory clean --all-logs # also removes log directories for done, cancelled, or unknown tasks
+```
+
+`factory clean` never deletes worktrees or logs belonging to active (`queued`, `preparing`, `running`, `verifying`, `awaiting_approval`, `integrating`) or `failed` tasks so you can always inspect diffs or retry.
+
 ## Run Continuously with `factory watch`
 
 Start the background orchestrator loop to automatically pick up newly enqueued, unblocked, or rejected tasks:
@@ -62,8 +110,9 @@ Start the background orchestrator loop to automatically pick up newly enqueued, 
 factory watch --concurrency 2 --poll-ms 2000
 ```
 
-- On startup, `watch` recovers any tasks left in transient in-flight states (`preparing`, `running`, `verifying`, `integrating`) from a previous crash back to `queued`.
-- Press `Ctrl-C` for graceful shutdown (waits for currently spawned tasks to finish).
+- **Exclusive lockfile**: `watch` acquires `.factory/watch.lock` with its PID and fails cleanly if another live `watch` process already owns the repo. Stale lockfiles from dead PIDs are recovered automatically.
+- **Crash recovery**: On startup, `watch` recovers any tasks left in transient in-flight states (`preparing`, `running`, `verifying`, `integrating`) back to `queued`.
+- Press `Ctrl-C` for graceful shutdown (waits for currently spawned tasks to finish and removes `.factory/watch.lock`).
 
 ## Enable Autonomous ("Dark Factory") Mode
 

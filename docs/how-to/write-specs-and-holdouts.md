@@ -35,10 +35,12 @@ factory add specs/add-clean.md
 ```
 
 > **Tip:** Plain Markdown files (starting with `# Title`) and `.toml` spec files are also accepted. You can also skip files completely and pass `--title`, `--prompt`, `--criteria`, and `--depends-on` flags to `factory add`.
+>
+> **Task ID rules:** Explicit IDs must be `1..=64` characters matching `[a-z0-9][a-z0-9_-]*` (no uppercase, spaces, slashes, `..`, or leading `-`/`_`). Invalid IDs are rejected before touching SQLite or the filesystem.
 
 ## Chain Tasks into a Dependency DAG
 
-To make Task B wait until Task A has been verified and merged into the base branch, list Task A's ID in `depends_on`:
+To make Task B wait until Task A has been verified and merged into the base branch, enqueue Task A first, then list Task A's ID in Task B's `depends_on`:
 
 ```markdown
 +++
@@ -49,6 +51,8 @@ depends_on = ["add-clean"]
 ...
 ```
 
+On enqueue, `factory` validates `depends_on`—rejecting self-dependencies, unknown task IDs, and cycles, and automatically deduplicating entries.
+
 When you drain the queue with concurrency:
 
 ```bash
@@ -57,6 +61,7 @@ factory run --concurrency 2
 
 - Independent tasks run in parallel in separate git worktrees.
 - `add-watch-specs` stays `queued` until `add-clean` reaches `done`.
+- If an upstream task reaches `failed` or `cancelled`, `drain_queue` records an `engine.blocked` event for any queued dependents instead of silently stalling.
 - Once `add-clean` merges into `main`, `add-watch-specs` branches off the updated `main` so it automatically sees `add-clean`'s code.
 
 ## Create Hidden Holdout Acceptance Tests

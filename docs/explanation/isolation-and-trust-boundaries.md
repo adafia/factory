@@ -43,3 +43,12 @@ By defaulting `policy.require_approval = true`, `factory` shifts the human role 
 - You never spend review time on code that doesn't compile or fails tests.
 - When you spot a design issue, `factory reject --feedback "..."` feeds your critique directly back into the same closed retry loop rather than forcing you to finish the change manually.
 - Once you trust your spec quality and holdout coverage for a class of tasks, you can opt in to autonomous merging per task (`--auto-approve`) or per repository (`require_approval = false`).
+
+## 5. Defense-in-Depth Hardening Guarantees
+
+To make `factory` safe for unattended local execution, four additional operational boundaries are enforced:
+
+- **Strict Task ID Validation**: Task IDs map directly to directory names (`.factory/worktrees/<id>`, `.factory/logs/<id>`) and git branch refs (`factory/<id>`). `validate_task_id` restricts IDs to `[a-z0-9][a-z0-9_-]*` (1..=64 chars) and is enforced across `WorkSpec`, `FactoryEngine::enqueue`, `SqliteStore::insert_task`, and `GitWorktreeSandbox::prepare`, preventing path traversal or malformed git refs.
+- **Process-Group Timeout Termination**: Workers and shell checks frequently spawn child compilers, test runners, or background servers. On Unix, `process.rs` launches each subprocess in its own process group (`process_group(0)`), drains `stdout`/`stderr` concurrently without pipe deadlocks, and on timeout sends `SIGTERM` followed by `SIGKILL` to the entire process group (`-<pid>`) so no grandchild processes survive.
+- **Atomic Claiming & Exclusive Watch Lock**: Single-task runs (`claim_task`) and queue drains (`claim_runnable_tasks`) both use guarded SQLite transitions (`WHERE status = 'queued'`) so concurrent CLI invocations cannot double-run a task, and `factory watch` holds an exclusive `.factory/watch.lock` PID file (auto-recovering stale lockfiles from dead processes).
+- **Safe Housekeeping (`factory clean`)**: Cleanup only touches worktrees and logs for terminal (`done`, `cancelled`) or orphaned tasks—never deleting active or `failed` task directories needed for diff inspection or retry.

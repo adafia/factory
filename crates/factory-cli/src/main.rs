@@ -109,9 +109,7 @@ enum Commands {
     },
 
     /// Show detailed metadata, attempts, and events for a task
-    Inspect {
-        id: String,
-    },
+    Inspect { id: String },
 
     /// View worker/verifier logs and event traces for a task
     Logs {
@@ -127,14 +125,10 @@ enum Commands {
     },
 
     /// Show the candidate git diff for a task
-    Diff {
-        id: String,
-    },
+    Diff { id: String },
 
     /// Approve a task waiting at the human gate and integrate it
-    Approve {
-        id: String,
-    },
+    Approve { id: String },
 
     /// Reject a task waiting at the human gate and send feedback back to the worker
     Reject {
@@ -145,14 +139,10 @@ enum Commands {
     },
 
     /// Re-queue a failed task for another attempt
-    Retry {
-        id: String,
-    },
+    Retry { id: String },
 
     /// Cancel a task and clean up its worktree
-    Cancel {
-        id: String,
-    },
+    Cancel { id: String },
 
     /// Run preflight diagnostics on the repository and local environment
     Doctor {
@@ -334,9 +324,8 @@ async fn run() -> Result<ExitCode> {
         } => {
             let engine = attach_progress_listener(FactoryEngine::open(repo_root)?, quiet);
             let conc = concurrency.unwrap_or(engine.config().factory.concurrency);
-            let poll = Duration::from_millis(
-                poll_ms.unwrap_or(engine.config().factory.poll_interval_ms),
-            );
+            let poll =
+                Duration::from_millis(poll_ms.unwrap_or(engine.config().factory.poll_interval_ms));
             println!(
                 "Watching factory queue in {} (concurrency={}, poll={}ms). Press Ctrl-C to stop.",
                 engine.repo_root().display(),
@@ -363,8 +352,8 @@ async fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             println!(
-                "{:<28} {:<18} {:<10} {:<10} {}",
-                "ID", "STATUS", "ATTEMPTS", "WORKER", "TITLE"
+                "{:<28} {:<18} {:<10} {:<10} TITLE",
+                "ID", "STATUS", "ATTEMPTS", "WORKER"
             );
             println!("{}", "-".repeat(92));
             for t in tasks {
@@ -404,7 +393,10 @@ async fn run() -> Result<ExitCode> {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "-".to_string())
             );
-            println!("Attempts:    {}/{}", task.current_attempt, task.max_attempts);
+            println!(
+                "Attempts:    {}/{}",
+                task.current_attempt, task.max_attempts
+            );
             if !task.depends_on.is_empty() {
                 println!("Depends on:  {}", task.depends_on.join(", "));
             }

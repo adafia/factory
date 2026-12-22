@@ -23,8 +23,17 @@ Initializes `factory.toml` and `.factory/` (`factory.db`, `worktrees/`, `logs/`,
 
 ---
 
+### `factory doctor`
+Runs preflight diagnostics on the repository and local environment (`git_repository`, `configuration`, `base_branch`, `state_store`, `default_worker`, `verification_checks`). Works even outside a Git repository or with a missing/invalid `factory.toml`. Exits `0` if all required checks pass (warnings do not fail the report) and non-zero otherwise.
+
+| Option | Description |
+|---|---|
+| `--json` | Emit full `DoctorReport` as pretty-printed JSON. |
+
+---
+
 ### `factory add [SPEC]`
-Enqueues a new work item into SQLite. Accepts a Markdown (`+++` TOML frontmatter or `# Title`) or `.toml` spec file, inline flags, or both (inline flags override/extend fields from `[SPEC]`).
+Enqueues a new work item into SQLite. Accepts a Markdown (`+++` TOML frontmatter or `# Title`) or `.toml` spec file, inline flags, or both (inline flags override/extend fields from `[SPEC]`). Validates task ID format (`[a-z0-9][a-z0-9_-]*`, 1..=64 chars) and `depends_on` DAG invariants before inserting.
 
 | Argument / Option | Description |
 |---|---|
@@ -33,7 +42,7 @@ Enqueues a new work item into SQLite. Accepts a Markdown (`+++` TOML frontmatter
 | `--title <TITLE>` | Task title (required if `[SPEC]` is omitted). |
 | `--prompt <TEXT>` | Task description / prompt body. |
 | `--criteria <TEXT>` | Acceptance criterion (repeatable). |
-| `--depends-on <TASK_ID>` | Upstream task ID that must reach `done` first (repeatable). |
+| `--depends-on <TASK_ID>` | Upstream task ID that must exist in the store and reach `done` first (repeatable). |
 | `--worker <PROFILE>` | Override configured worker profile name. |
 | `--max-attempts <N>` | Override maximum attempts before failing. |
 | `--auto-approve` | Sets `require_approval = false` for this task. |
@@ -41,22 +50,24 @@ Enqueues a new work item into SQLite. Accepts a Markdown (`+++` TOML frontmatter
 ---
 
 ### `factory run [ID]`
-Executes a single task or drains all runnable queued tasks in dependency order.
+Executes a single task (claimed atomically) or drains all runnable queued tasks in dependency order. Streams live timestamped lifecycle events to `stderr` unless `--quiet` is passed.
 
 | Argument / Option | Description |
 |---|---|
 | `[ID]` | Specific task ID to run. If omitted, drains all runnable queued tasks. |
 | `-j`, `--concurrency <N>` | Maximum parallel tasks when draining the queue (defaults to `factory.concurrency`). |
+| `-q`, `--quiet` | Suppress live lifecycle progress lines on `stderr`. |
 
 ---
 
 ### `factory watch`
-Runs the orchestrator as a continuous daemon loop until `Ctrl-C`. Recovers transient in-flight tasks on startup.
+Runs the orchestrator as a continuous daemon loop until `Ctrl-C`. Acquires an exclusive `.factory/watch.lock` PID lockfile (recovering stale dead PIDs), recovers transient in-flight tasks on startup, and streams live progress to `stderr` unless `--quiet` is passed.
 
 | Option | Description |
 |---|---|
 | `-j`, `--concurrency <N>` | Maximum parallel tasks (defaults to `factory.concurrency`). |
 | `--poll-ms <MS>` | Queue polling interval in milliseconds (defaults to `factory.poll_interval_ms`). |
+| `-q`, `--quiet` | Suppress live lifecycle progress lines on `stderr`. |
 
 ---
 
@@ -110,3 +121,14 @@ Moves a `failed` task back to `queued`, ensuring at least one remaining attempt.
 
 ### `factory cancel <ID>`
 Marks a task `cancelled` and cleans up its git worktree (preserving the git branch).
+
+---
+
+### `factory clean`
+Safely removes orphaned or terminal (`done`/`cancelled`) worktrees under `.factory/worktrees/` and runs `git worktree prune`. Preserves worktrees and logs for all active (`queued`, `preparing`, `running`, `verifying`, `awaiting_approval`, `integrating`) and `failed` tasks.
+
+| Option | Description |
+|---|---|
+| `--dry-run` | Report what would be removed without modifying disk. |
+| `--all-logs` | Also remove log directories under `.factory/logs/` for `done`, `cancelled`, or unknown tasks. |
+| `--json` | Emit full `CleanReport` as pretty-printed JSON. |

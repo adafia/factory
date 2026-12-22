@@ -132,7 +132,11 @@ impl SqliteStore {
     pub fn get_task(&self, id: &str) -> Result<WorkItem> {
         let conn = self.conn.lock().unwrap();
         let item = conn
-            .query_row("SELECT * FROM tasks WHERE id = ?1", params![id], row_to_task)
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                params![id],
+                row_to_task,
+            )
             .optional()?
             .ok_or_else(|| FactoryError::NotFound(id.to_string()))?;
         Ok(item)
@@ -228,7 +232,11 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut task = tx
-            .query_row("SELECT * FROM tasks WHERE id = ?1", params![id], row_to_task)
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                params![id],
+                row_to_task,
+            )
             .optional()?
             .ok_or_else(|| FactoryError::NotFound(id.to_string()))?;
 
@@ -491,7 +499,9 @@ impl SqliteStore {
 fn parse_dt(s: String) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(&s)
         .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })
 }
 
 fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
@@ -514,7 +524,7 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
         timeout_secs: row.get::<_, i64>("timeout_secs")? as u64,
         require_approval: req_approval.map(|v| v != 0),
         holdout_checks: serde_json::from_str(&holdouts_raw).unwrap_or_default(),
-        status: TaskStatus::from_str(&status_raw).unwrap_or(TaskStatus::Failed),
+        status: status_raw.parse().unwrap_or(TaskStatus::Failed),
         branch_name: row.get("branch_name")?,
         worktree_path: worktree_raw.map(PathBuf::from),
         current_attempt: row.get("current_attempt")?,
@@ -535,7 +545,7 @@ fn row_to_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttemptRecord> {
         task_id: row.get("task_id")?,
         attempt_num: row.get("attempt_num")?,
         worker_name: row.get("worker_name")?,
-        status: AttemptStatus::from_str(&status_raw).unwrap_or(AttemptStatus::Failed),
+        status: status_raw.parse().unwrap_or(AttemptStatus::Failed),
         worker_exit_code: row.get("worker_exit_code")?,
         log_path: log_raw.map(PathBuf::from),
         verification: ver_raw.and_then(|s| serde_json::from_str(&s).ok()),
@@ -624,7 +634,9 @@ mod tests {
         assert!(matches!(err, FactoryError::InvalidTransition { .. }));
 
         // Once step-a is Done, step-b can be claimed
-        store.update_task_status("step-a", TaskStatus::Done).unwrap();
+        store
+            .update_task_status("step-a", TaskStatus::Done)
+            .unwrap();
         let claimed_b = store.claim_task("step-b").unwrap();
         assert_eq!(claimed_b.status, TaskStatus::Preparing);
     }

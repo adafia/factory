@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use factory_core::{
     CheckSpec, CleanOptions, FactoryConfig, FactoryEngine, FactoryError, FactoryEvent,
-    GitWorktreeSandbox, IntegrationMode, Sandbox, TaskStatus, WorkSpec, WorkerKind,
-    WorkerProfile, validate_dependency_graph,
+    GitWorktreeSandbox, IntegrationMode, Sandbox, TaskStatus, WorkSpec, WorkerKind, WorkerProfile,
+    validate_dependency_graph,
 };
 use tempfile::TempDir;
 
@@ -311,7 +311,14 @@ async fn enqueue_rejects_invalid_task_id_without_inserting_into_sqlite() {
 
     let engine = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
 
-    for bad_id in ["../escape", "_engine", "foo/bar", "UpperCase", "-leading", ""] {
+    for bad_id in [
+        "../escape",
+        "_engine",
+        "foo/bar",
+        "UpperCase",
+        "-leading",
+        "",
+    ] {
         let err = engine
             .enqueue(WorkSpec {
                 id: Some(bad_id.to_string()),
@@ -569,7 +576,10 @@ async fn watch_lockfile_enforces_exclusivity_and_recovers_stale_lock() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(lock_path.exists(), "watch should create .factory/watch.lock");
+    assert!(
+        lock_path.exists(),
+        "watch should create .factory/watch.lock"
+    );
     let pid_text = std::fs::read_to_string(&lock_path).unwrap();
     assert_eq!(pid_text.trim(), std::process::id().to_string());
 
@@ -674,7 +684,10 @@ echo "ok" > "$FACTORY_TASK_ID.txt"
 
     let _completed = engine.drain_queue(2).await.unwrap();
 
-    assert_eq!(engine.get_task("fail-root").unwrap().status, TaskStatus::Failed);
+    assert_eq!(
+        engine.get_task("fail-root").unwrap().status,
+        TaskStatus::Failed
+    );
     assert_eq!(
         engine.get_task("approval-root").unwrap().status,
         TaskStatus::AwaitingApproval
@@ -895,7 +908,10 @@ echo "$FACTORY_TASK_ID" > "$FACTORY_TASK_ID.txt"
         .await
         .unwrap();
     assert!(dry.dry_run);
-    assert_eq!(dry.removed_worktrees, vec![done_wt.clone(), orphan_wt.clone()]);
+    assert_eq!(
+        dry.removed_worktrees,
+        vec![done_wt.clone(), orphan_wt.clone()]
+    );
     assert!(dry.removed_logs.is_empty());
     assert_eq!(dry.skipped_active, vec!["awaiting-task", "failed-task"]);
     assert!(done_wt.exists());
@@ -928,8 +944,14 @@ echo "$FACTORY_TASK_ID" > "$FACTORY_TASK_ID.txt"
         .output()
         .unwrap();
     let wt_stdout = String::from_utf8_lossy(&wt_list.stdout);
-    assert!(!wt_stdout.contains("done-task"), "git worktree list still mentions done-task: {wt_stdout}");
-    assert!(!wt_stdout.contains("orphan-task"), "git worktree list still mentions orphan-task: {wt_stdout}");
+    assert!(
+        !wt_stdout.contains("done-task"),
+        "git worktree list still mentions done-task: {wt_stdout}"
+    );
+    assert!(
+        !wt_stdout.contains("orphan-task"),
+        "git worktree list still mentions orphan-task: {wt_stdout}"
+    );
     assert!(wt_stdout.contains("awaiting-task"));
     assert!(wt_stdout.contains("failed-task"));
 
