@@ -1,5 +1,7 @@
 # Software Factory (`factory`)
 
+> **Status: Early Alpha (`0.1.0-alpha.1`)** — Actively evolving. CLI flags, `factory.toml` schema, spec frontmatter, and SQLite storage layout may have breaking changes prior to `1.0`.
+
 A local-first, Rust-powered agentic software factory that turns structured specs into verified, integrated Git changes.
 
 ## Documentation (Diátaxis)
@@ -28,7 +30,10 @@ Full documentation is organized in [`docs/`](docs/README.md):
 ## Quickstart
 
 ```bash
-# Build the CLI
+# Install from GitHub (requires Rust and Git)
+cargo install --git https://github.com/adafia/factory factory-cli
+
+# Or build from a local clone
 cargo build --release
 
 # Initialize inside any git repo and verify your environment
