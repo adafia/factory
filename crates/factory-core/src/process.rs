@@ -24,7 +24,7 @@ pub fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", command]);
+        cmd.arg("/C").raw_arg(command);
         cmd
     }
     #[cfg(not(windows))]

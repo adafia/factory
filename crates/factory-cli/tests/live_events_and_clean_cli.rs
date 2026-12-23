@@ -46,10 +46,12 @@ fn init_temp_repo(cleanup_worktree: bool) -> (TempDir, FactoryConfig) {
     cfg.worker.default = "scripted".to_string();
     let (worker_cmd, worker_args, check_cmd) = if cfg!(windows) {
         (
-            "cmd",
+            "powershell",
             vec![
-                "/C".to_string(),
-                r#"if "%FACTORY_TASK_ID%"=="fail-task" (echo intentional error 1>&2 & exit /b 1) else (echo ok:%FACTORY_TASK_ID%> "%FACTORY_TASK_ID%.txt")"#
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                r#"if ($env:FACTORY_TASK_ID -eq 'fail-task') { [Console]::Error.WriteLine('intentional error'); exit 1 } [IO.File]::WriteAllText((Join-Path (Get-Location) "$($env:FACTORY_TASK_ID).txt"), "ok:$($env:FACTORY_TASK_ID)`n")"#
                     .to_string(),
             ],
             "exit /b 0",
