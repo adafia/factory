@@ -999,7 +999,29 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let filter = format!("PID eq {pid}");
+    match std::process::Command::new("tasklist")
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let needle = format!(",\"{pid}\",");
+            stdout.lines().any(|line| line.contains(&needle))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn is_pid_alive(pid: u32) -> bool {
     pid > 0
 }
@@ -1034,8 +1056,13 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn spawn_and_reap_dead_pid() -> u32 {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit /b 0"])
+            .spawn()
+            .expect("short-lived child should spawn");
+        #[cfg(not(windows))]
         let mut child = std::process::Command::new("sh")
             .args(["-c", "exit 0"])
             .spawn()
@@ -1118,7 +1145,6 @@ mod tests {
         assert!(!lock_path.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn watch_lock_recovers_from_stale_dead_pid() {
         let dir = tempfile::TempDir::new().unwrap();

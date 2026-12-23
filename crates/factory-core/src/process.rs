@@ -19,6 +19,22 @@ pub enum CommandRunOutcome {
     TimedOut,
 }
 
+/// Builds a platform-native shell command (`sh -c` on Unix, `cmd /C` on Windows).
+pub fn shell_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", command]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
 /// Spawns `cmd` in its own Unix process group (`pgid == child.id()`), concurrently drains
 /// stdout and stderr to prevent pipe deadlocks, and terminates the entire process group
 /// (SIGTERM -> brief grace period -> SIGKILL) if `timeout` elapses.
@@ -148,7 +164,25 @@ async fn terminate_process_group(child: &mut Child, child_pid: Option<u32>, alre
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+async fn terminate_process_group(child: &mut Child, child_pid: Option<u32>, already_reaped: bool) {
+    // Terminate the entire process tree (child + grandchildren) via taskkill /T /F.
+    if let Some(pid) = child_pid.filter(|&pid| pid > 0) {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    if !already_reaped {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 async fn terminate_process_group(child: &mut Child, _child_pid: Option<u32>, already_reaped: bool) {
     if !already_reaped {
         let _ = child.kill().await;
@@ -266,5 +300,31 @@ awk 'BEGIN { for (i = 0; i < 4000; i++) { printf "stdout-line-%060d\n", i; print
             !alive,
             "grandchild PID {pid} ignoring SIGTERM should have been killed via SIGKILL"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shell_command_completes_and_times_out_cleanly() {
+        let mut ok_cmd = shell_command("echo hello");
+        let outcome = run_command_with_timeout(&mut ok_cmd, Duration::from_secs(10))
+            .await
+            .expect("cmd should run");
+        match outcome {
+            CommandRunOutcome::Completed(output) => {
+                assert!(output.status.success());
+                assert!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .to_ascii_lowercase()
+                        .contains("hello")
+                );
+            }
+            CommandRunOutcome::TimedOut => panic!("simple echo command should not time out"),
+        }
+
+        let mut hang_cmd = shell_command("ping -n 30 127.0.0.1 >nul");
+        let timed_out = run_command_with_timeout(&mut hang_cmd, Duration::from_secs(1))
+            .await
+            .expect("hanging cmd should spawn");
+        assert!(matches!(timed_out, CommandRunOutcome::TimedOut));
     }
 }

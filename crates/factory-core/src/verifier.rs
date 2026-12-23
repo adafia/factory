@@ -2,12 +2,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tokio::process::Command;
 
 use crate::config::{CheckSpec, FactoryConfig};
 use crate::error::Result;
 use crate::model::{CheckResult, CheckTier, VerificationReport, WorkItem};
-use crate::process::{CommandRunOutcome, run_command_with_timeout};
+use crate::process::{CommandRunOutcome, run_command_with_timeout, shell_command};
 
 /// The Verification Oracle primitive: evaluates candidate changes independently of the worker.
 #[async_trait]
@@ -40,10 +39,8 @@ impl ShellVerifier {
         spec: &CheckSpec,
         tier: CheckTier,
     ) -> CheckResult {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", &spec.command])
-            .current_dir(workdir)
-            .env("FACTORY_TASK_ID", task_id);
+        let mut cmd = shell_command(&spec.command);
+        cmd.current_dir(workdir).env("FACTORY_TASK_ID", task_id);
 
         if tier == CheckTier::Holdout {
             cmd.env("FACTORY_HOLDOUT_DIR", &self.holdout_dir);

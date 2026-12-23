@@ -44,6 +44,31 @@ fn init_temp_git_repo() -> TempDir {
     dir
 }
 
+fn scripted_profile(unix_sh: &str, windows_ps: &str) -> WorkerProfile {
+    if cfg!(windows) {
+        WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("powershell".to_string()),
+            args: vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                windows_ps.to_string(),
+            ],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        }
+    } else {
+        WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("sh".to_string()),
+            args: vec!["-c".to_string(), unix_sh.to_string()],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        }
+    }
+}
+
 #[tokio::test]
 async fn closed_loop_retry_with_holdout_isolation_and_auto_merge() {
     let repo = init_temp_git_repo();
@@ -59,7 +84,7 @@ async fn closed_loop_retry_with_holdout_isolation_and_auto_merge() {
     // - Verifies AGENTS.md steering rule was injected into prompt
     // - Attempt 1 writes wrong value -> fails holdout check
     // - Attempt 2 reads feedback in prompt and writes expected value -> passes
-    let worker_script = r#"
+    let unix_script = r#"
 set -e
 if [ -n "$FACTORY_HOLDOUT_DIR" ]; then
   echo "LEAK: FACTORY_HOLDOUT_DIR should never be exposed to worker" >&2
@@ -73,44 +98,75 @@ else
   echo "hello factory" > hello.txt
 fi
 "#;
+    let windows_script = r#"
+$ErrorActionPreference = 'Stop'
+if ($env:FACTORY_HOLDOUT_DIR) {
+  [Console]::Error.WriteLine('LEAK: FACTORY_HOLDOUT_DIR should never be exposed to worker')
+  exit 99
+}
+$prompt = [IO.File]::ReadAllText($env:FACTORY_PROMPT_FILE)
+if (-not $prompt.Contains('Always write clean, minimal files.')) { exit 2 }
+$target = Join-Path (Get-Location) 'hello.txt'
+if ($env:FACTORY_ATTEMPT -eq '1') {
+  [IO.File]::WriteAllText($target, "hello wrong`n")
+} else {
+  if (-not $prompt.Contains("expected 'hello factory'")) { exit 3 }
+  [IO.File]::WriteAllText($target, "hello factory`n")
+}
+"#;
 
     cfg.worker.profiles.insert(
         "scripted".to_string(),
-        WorkerProfile {
-            kind: WorkerKind::Shell,
-            command: Some("sh".to_string()),
-            args: vec!["-c".to_string(), worker_script.to_string()],
-            env: HashMap::new(),
-            timeout_secs: Some(30),
-        },
+        scripted_profile(unix_script, windows_script),
     );
 
     // Repo check: hello.txt must exist
     cfg.verification.checks.push(CheckSpec {
         name: "file-exists".to_string(),
-        command: "test -f hello.txt".to_string(),
+        command: if cfg!(windows) {
+            "if not exist hello.txt exit /b 1".to_string()
+        } else {
+            "test -f hello.txt".to_string()
+        },
         timeout_secs: 30,
     });
 
     // Holdout check stored outside repo tree (in .factory/holdouts)
     let holdout_dir = cfg.holdout_dir(repo.path());
     std::fs::create_dir_all(&holdout_dir).unwrap();
-    std::fs::write(
-        holdout_dir.join("verify_greeting.sh"),
-        r#"#!/bin/sh
+    if cfg!(windows) {
+        std::fs::write(
+            holdout_dir.join("verify_greeting.ps1"),
+            r#"$content = [IO.File]::ReadAllText((Join-Path (Get-Location) 'hello.txt')).Trim()
+if ($content -ne 'hello factory') {
+  [Console]::Error.WriteLine("expected 'hello factory', got '$content'")
+  exit 1
+}
+"#,
+        )
+        .unwrap();
+        cfg.verification.holdout_checks.push(CheckSpec {
+            name: "greeting-acceptance".to_string(),
+            command: r#"powershell -NoProfile -NonInteractive -File "%FACTORY_HOLDOUT_DIR%\verify_greeting.ps1""#.to_string(),
+            timeout_secs: 30,
+        });
+    } else {
+        std::fs::write(
+            holdout_dir.join("verify_greeting.sh"),
+            r#"#!/bin/sh
 if [ "$(cat hello.txt)" != "hello factory" ]; then
   echo "expected 'hello factory', got '$(cat hello.txt)'" >&2
   exit 1
 fi
 "#,
-    )
-    .unwrap();
-
-    cfg.verification.holdout_checks.push(CheckSpec {
-        name: "greeting-acceptance".to_string(),
-        command: "sh \"$FACTORY_HOLDOUT_DIR/verify_greeting.sh\"".to_string(),
-        timeout_secs: 30,
-    });
+        )
+        .unwrap();
+        cfg.verification.holdout_checks.push(CheckSpec {
+            name: "greeting-acceptance".to_string(),
+            command: "sh \"$FACTORY_HOLDOUT_DIR/verify_greeting.sh\"".to_string(),
+            timeout_secs: 30,
+        });
+    }
 
     cfg.save_to_repo(repo.path()).unwrap();
     let engine = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
@@ -156,7 +212,7 @@ async fn human_gate_reject_feedback_and_approve_flow() {
     cfg.policy.require_approval = true;
     cfg.worker.default = "scripted".to_string();
 
-    let worker_script = r#"
+    let unix_script = r#"
 set -e
 if grep -q "Use uppercase" "$FACTORY_PROMPT_FILE"; then
   echo "VERSION=V2" > version.txt
@@ -164,21 +220,29 @@ else
   echo "version=v1" > version.txt
 fi
 "#;
+    let windows_script = r#"
+$ErrorActionPreference = 'Stop'
+$prompt = [IO.File]::ReadAllText($env:FACTORY_PROMPT_FILE)
+$target = Join-Path (Get-Location) 'version.txt'
+if ($prompt.Contains('Use uppercase')) {
+  [IO.File]::WriteAllText($target, "VERSION=V2`n")
+} else {
+  [IO.File]::WriteAllText($target, "version=v1`n")
+}
+"#;
 
     cfg.worker.profiles.insert(
         "scripted".to_string(),
-        WorkerProfile {
-            kind: WorkerKind::Shell,
-            command: Some("sh".to_string()),
-            args: vec!["-c".to_string(), worker_script.to_string()],
-            env: HashMap::new(),
-            timeout_secs: Some(30),
-        },
+        scripted_profile(unix_script, windows_script),
     );
 
     cfg.verification.checks.push(CheckSpec {
         name: "version-file".to_string(),
-        command: "test -s version.txt".to_string(),
+        command: if cfg!(windows) {
+            "if not exist version.txt exit /b 1".to_string()
+        } else {
+            "test -s version.txt".to_string()
+        },
         timeout_secs: 30,
     });
 
@@ -235,7 +299,7 @@ async fn dependency_dag_executes_in_order_during_queue_drain() {
     cfg.policy.require_approval = false;
     cfg.worker.default = "dag-worker".to_string();
 
-    let worker_script = r#"
+    let unix_script = r#"
 set -e
 if [ "$FACTORY_TASK_ID" = "step-a" ]; then
   echo "base-artifact" > base.txt
@@ -244,16 +308,22 @@ elif [ "$FACTORY_TASK_ID" = "step-b" ]; then
   printf "%s+derived\n" "$(cat base.txt)" > derived.txt
 fi
 "#;
+    let windows_script = r#"
+$ErrorActionPreference = 'Stop'
+$basePath = Join-Path (Get-Location) 'base.txt'
+$derivedPath = Join-Path (Get-Location) 'derived.txt'
+if ($env:FACTORY_TASK_ID -eq 'step-a') {
+  [IO.File]::WriteAllText($basePath, "base-artifact`n")
+} elseif ($env:FACTORY_TASK_ID -eq 'step-b') {
+  if (-not (Test-Path $basePath)) { exit 1 }
+  $base = [IO.File]::ReadAllText($basePath).Trim()
+  [IO.File]::WriteAllText($derivedPath, "$base+derived`n")
+}
+"#;
 
     cfg.worker.profiles.insert(
         "dag-worker".to_string(),
-        WorkerProfile {
-            kind: WorkerKind::Shell,
-            command: Some("sh".to_string()),
-            args: vec!["-c".to_string(), worker_script.to_string()],
-            env: HashMap::new(),
-            timeout_secs: Some(30),
-        },
+        scripted_profile(unix_script, windows_script),
     );
 
     cfg.save_to_repo(repo.path()).unwrap();
@@ -506,16 +576,10 @@ async fn concurrent_run_task_claims_atomically() {
     cfg.worker.default = "slow-worker".to_string();
     cfg.worker.profiles.insert(
         "slow-worker".to_string(),
-        WorkerProfile {
-            kind: WorkerKind::Shell,
-            command: Some("sh".to_string()),
-            args: vec![
-                "-c".to_string(),
-                "sleep 0.2 && echo done > output.txt".to_string(),
-            ],
-            env: HashMap::new(),
-            timeout_secs: Some(30),
-        },
+        scripted_profile(
+            "sleep 0.2 && echo done > output.txt",
+            "Start-Sleep -Milliseconds 200; [IO.File]::WriteAllText((Join-Path (Get-Location) 'output.txt'), \"done`n\")",
+        ),
     );
     cfg.save_to_repo(repo.path()).unwrap();
 
@@ -543,7 +607,6 @@ async fn concurrent_run_task_claims_atomically() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn watch_lockfile_enforces_exclusivity_and_recovers_stale_lock() {
     let repo = init_temp_git_repo();
@@ -606,7 +669,14 @@ async fn watch_lockfile_enforces_exclusivity_and_recovers_stale_lock() {
     );
 
     // 2. Stale lockfile from dead PID is cleaned up and replaced
-    let mut dead_child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let mut dead_child = if cfg!(windows) {
+        Command::new("cmd")
+            .args(["/C", "exit /b 0"])
+            .spawn()
+            .unwrap()
+    } else {
+        Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap()
+    };
     let dead_pid = dead_child.id();
     let _ = dead_child.wait();
 
@@ -634,23 +704,24 @@ async fn drain_queue_records_engine_blocked_events_for_failed_and_cancelled_depe
     cfg.policy.require_approval = false;
     cfg.worker.default = "scripted".to_string();
 
-    let worker_script = r#"
+    let unix_script = r#"
 if [ "$FACTORY_TASK_ID" = "fail-root" ]; then
   echo "intentional failure" >&2
   exit 1
 fi
 echo "ok" > "$FACTORY_TASK_ID.txt"
 "#;
+    let windows_script = r#"
+if ($env:FACTORY_TASK_ID -eq 'fail-root') {
+  [Console]::Error.WriteLine('intentional failure')
+  exit 1
+}
+[IO.File]::WriteAllText((Join-Path (Get-Location) "$($env:FACTORY_TASK_ID).txt"), "ok`n")
+"#;
 
     cfg.worker.profiles.insert(
         "scripted".to_string(),
-        WorkerProfile {
-            kind: WorkerKind::Shell,
-            command: Some("sh".to_string()),
-            args: vec!["-c".to_string(), worker_script.to_string()],
-            env: HashMap::new(),
-            timeout_secs: Some(30),
-        },
+        scripted_profile(unix_script, windows_script),
     );
     cfg.save_to_repo(repo.path()).unwrap();
 
@@ -739,7 +810,7 @@ async fn event_listener_receives_lifecycle_events_during_task_run_and_approval()
     cfg.policy.require_approval = true;
     cfg.worker.default = "scripted".to_string();
 
-    let worker_script = r#"
+    let unix_script = r#"
 set -e
 if [ "$FACTORY_ATTEMPT" = "1" ]; then
   echo "bad" > artifact.txt
@@ -747,20 +818,27 @@ else
   echo "good" > artifact.txt
 fi
 "#;
+    let windows_script = r#"
+$ErrorActionPreference = 'Stop'
+$target = Join-Path (Get-Location) 'artifact.txt'
+if ($env:FACTORY_ATTEMPT -eq '1') {
+  [IO.File]::WriteAllText($target, "bad`n")
+} else {
+  [IO.File]::WriteAllText($target, "good`n")
+}
+"#;
 
     cfg.worker.profiles.insert(
         "scripted".to_string(),
-        WorkerProfile {
-            kind: WorkerKind::Shell,
-            command: Some("sh".to_string()),
-            args: vec!["-c".to_string(), worker_script.to_string()],
-            env: HashMap::new(),
-            timeout_secs: Some(30),
-        },
+        scripted_profile(unix_script, windows_script),
     );
     cfg.verification.checks.push(CheckSpec {
         name: "artifact-good".to_string(),
-        command: "test \"$(cat artifact.txt)\" = \"good\"".to_string(),
+        command: if cfg!(windows) {
+            r#"powershell -NoProfile -NonInteractive -Command "if ([IO.File]::ReadAllText((Join-Path (Get-Location) 'artifact.txt')).Trim() -ne 'good') { exit 1 }""#.to_string()
+        } else {
+            "test \"$(cat artifact.txt)\" = \"good\"".to_string()
+        },
         timeout_secs: 30,
     });
     cfg.save_to_repo(repo.path()).unwrap();
@@ -837,23 +915,22 @@ async fn engine_clean_removes_terminal_and_orphaned_worktrees_and_prunes_git_met
     cfg.worker.default = "scripted".to_string();
     cfg.worker.profiles.insert(
         "scripted".to_string(),
-        WorkerProfile {
-            kind: WorkerKind::Shell,
-            command: Some("sh".to_string()),
-            args: vec![
-                "-c".to_string(),
-                r#"
+        scripted_profile(
+            r#"
 if [ "$FACTORY_TASK_ID" = "failed-task" ]; then
   echo "boom" >&2
   exit 1
 fi
 echo "$FACTORY_TASK_ID" > "$FACTORY_TASK_ID.txt"
-"#
-                .to_string(),
-            ],
-            env: HashMap::new(),
-            timeout_secs: Some(30),
-        },
+"#,
+            r#"
+if ($env:FACTORY_TASK_ID -eq 'failed-task') {
+  [Console]::Error.WriteLine('boom')
+  exit 1
+}
+[IO.File]::WriteAllText((Join-Path (Get-Location) "$($env:FACTORY_TASK_ID).txt"), "$($env:FACTORY_TASK_ID)`n")
+"#,
+        ),
     );
     cfg.save_to_repo(repo.path()).unwrap();
 

@@ -41,19 +41,28 @@ fn write_healthy_config(repo: &Path) -> FactoryConfig {
     let mut cfg = FactoryConfig::default();
     cfg.factory.base_branch = "main".to_string();
     cfg.worker.default = "shell-worker".to_string();
+    let (shell_cmd, shell_args, check_cmd) = if cfg!(windows) {
+        (
+            "cmd",
+            vec!["/C".to_string(), "exit /b 0".to_string()],
+            "exit /b 0",
+        )
+    } else {
+        ("sh", vec!["-c".to_string(), "true".to_string()], "true")
+    };
     cfg.worker.profiles.insert(
         "shell-worker".to_string(),
         WorkerProfile {
             kind: WorkerKind::Shell,
-            command: Some("sh".to_string()),
-            args: vec!["-c".to_string(), "true".to_string()],
+            command: Some(shell_cmd.to_string()),
+            args: shell_args,
             env: HashMap::new(),
             timeout_secs: Some(30),
         },
     );
     cfg.verification.checks.push(CheckSpec {
         name: "smoke".to_string(),
-        command: "true".to_string(),
+        command: check_cmd.to_string(),
         timeout_secs: 10,
     });
     cfg.save_to_repo(repo).unwrap();

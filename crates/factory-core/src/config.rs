@@ -290,7 +290,13 @@ impl WorkerProfile {
                 WorkerKind::Claude => "claude",
                 WorkerKind::Codex => "codex",
                 WorkerKind::Gemini => "gemini",
-                WorkerKind::Shell => "sh",
+                WorkerKind::Shell => {
+                    if cfg!(windows) {
+                        "cmd"
+                    } else {
+                        "sh"
+                    }
+                }
             },
         }
     }

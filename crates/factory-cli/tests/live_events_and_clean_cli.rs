@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-use factory_core::{
-    CheckSpec, CleanReport, FactoryConfig, SqliteStore, TaskStatus, WorkerKind, WorkerProfile,
-};
+#[cfg(unix)]
+use factory_core::TaskStatus;
+use factory_core::{CheckSpec, CleanReport, FactoryConfig, SqliteStore, WorkerKind, WorkerProfile};
 use tempfile::TempDir;
 
 fn factory_bin() -> &'static str {
@@ -41,12 +44,20 @@ fn init_temp_repo(cleanup_worktree: bool) -> (TempDir, FactoryConfig) {
     cfg.policy.require_approval = false;
     cfg.integration.cleanup_worktree = cleanup_worktree;
     cfg.worker.default = "scripted".to_string();
-    cfg.worker.profiles.insert(
-        "scripted".to_string(),
-        WorkerProfile {
-            kind: WorkerKind::Shell,
-            command: Some("sh".to_string()),
-            args: vec![
+    let (worker_cmd, worker_args, check_cmd) = if cfg!(windows) {
+        (
+            "cmd",
+            vec![
+                "/C".to_string(),
+                r#"if "%FACTORY_TASK_ID%"=="fail-task" (echo intentional error 1>&2 & exit /b 1) else (echo ok:%FACTORY_TASK_ID%> "%FACTORY_TASK_ID%.txt")"#
+                    .to_string(),
+            ],
+            "exit /b 0",
+        )
+    } else {
+        (
+            "sh",
+            vec![
                 "-c".to_string(),
                 r#"
 if [ "$FACTORY_TASK_ID" = "fail-task" ]; then
@@ -57,13 +68,22 @@ echo "ok:$FACTORY_TASK_ID" > "$FACTORY_TASK_ID.txt"
 "#
                 .to_string(),
             ],
+            "true",
+        )
+    };
+    cfg.worker.profiles.insert(
+        "scripted".to_string(),
+        WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some(worker_cmd.to_string()),
+            args: worker_args,
             env: HashMap::new(),
             timeout_secs: Some(30),
         },
     );
     cfg.verification.checks.push(CheckSpec {
         name: "smoke".to_string(),
-        command: "true".to_string(),
+        command: check_cmd.to_string(),
         timeout_secs: 10,
     });
     cfg.save_to_repo(dir.path()).unwrap();

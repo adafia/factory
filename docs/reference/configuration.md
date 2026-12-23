@@ -28,7 +28,7 @@
 |---|---|---|---|
 | `worker.default` | string | `"claude"` (sample config uses `"agy"`) | Default profile name when a task does not specify `worker`. |
 | `kind` | enum | *required* | One of `"agy"`, `"claude"`, `"codex"`, `"gemini"`, `"shell"`. |
-| `command` | string? | *derived from `kind`* | Optional binary path/name override (`agy`, `claude`, `codex`, `gemini`, `sh`). |
+| `command` | string? | *derived from `kind`* | Optional binary path/name override (`agy`, `claude`, `codex`, `gemini`, or `sh`/`cmd` for `shell`). |
 | `args` | list[string] | `[]` | Extra CLI arguments. Supports template placeholders below. |
 | `env` | map[string,string] | `{}` | Additional environment variables passed to the worker process. |
 | `timeout_secs` | integer? | `null` | Optional profile-level timeout overriding `task.timeout_secs`. |
@@ -49,7 +49,7 @@ Built-in fallback profiles exist for `"agy"`, `"claude"`, `"codex"`, and `"gemin
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `holdout_dir` | path? | `.factory/holdouts` | Directory exposed via `$FACTORY_HOLDOUT_DIR` to holdout checks only. |
-| `checks` | list[CheckSpec] | `[]` | Tier 1 (repo) checks run inside the worktree via `sh -c <command>`. |
+| `checks` | list[CheckSpec] | `[]` | Tier 1 (repo) checks run inside the worktree via the platform shell (`sh -c` on Unix, `cmd /C` on Windows). |
 | `holdout_checks` | list[CheckSpec] | `[]` | Tier 2 (global holdout) checks run with `$FACTORY_HOLDOUT_DIR` set. |
 
 #### `CheckSpec` Fields
@@ -57,7 +57,7 @@ Built-in fallback profiles exist for `"agy"`, `"claude"`, `"codex"`, and `"gemin
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `name` | string | *required* | Human-readable check name shown in reports and logs. |
-| `command` | string | *required* | Shell command executed via `sh -c`. |
+| `command` | string | *required* | Shell command executed via `sh -c` (Unix) or `cmd /C` (Windows). |
 | `timeout_secs` | integer | `300` | Timeout in seconds for this check. |
 
 ### `[integration]`
