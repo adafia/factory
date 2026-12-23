@@ -65,6 +65,9 @@ pub enum FactoryError {
     #[error("Integration error: {0}")]
     Integration(String),
 
+    #[error("Update error: {0}")]
+    Update(String),
+
     #[error("Operation timed out after {0}s")]
     Timeout(u64),
 }

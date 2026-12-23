@@ -132,3 +132,16 @@ Safely removes orphaned or terminal (`done`/`cancelled`) worktrees under `.facto
 | `--dry-run` | Report what would be removed without modifying disk. |
 | `--all-logs` | Also remove log directories under `.factory/logs/` for `done`, `cancelled`, or unknown tasks. |
 | `--json` | Emit full `CleanReport` as pretty-printed JSON. |
+
+---
+
+### `factory update`
+Checks GitHub Releases (`adafia/factory`) for a newer version of `factory`, downloads the matching platform archive (`tar.gz` on macOS/Linux, `zip` on Windows), verifies its SHA-256 digest against `SHA256SUMS.txt`, atomically swaps the binary in place, and cleans up the old version (on Windows, any locked `.old` binary is removed automatically on the next `factory` startup). Works from any directory (no Git repository required).
+
+| Option | Description |
+|---|---|
+| `--check` | Check for updates without downloading or installing. |
+| `--pre` | Include pre-releases (e.g., `alpha`/`beta`). Automatically enabled when running a pre-release build. |
+| `--version <TAG>` | Install a specific release tag (e.g., `v0.1.0-alpha.2`). |
+| `--force` | Reinstall even if already on the target version. |
+| `--json` | Emit full `UpdateReport` as pretty-printed JSON. |

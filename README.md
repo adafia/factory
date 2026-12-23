@@ -33,6 +33,11 @@ Full documentation is organized in [`docs/`](docs/README.md):
 # Install from GitHub (requires Rust and Git)
 cargo install --git https://github.com/adafia/factory factory-cli
 
+# Or download a prebuilt binary from GitHub Releases (macOS, Linux, Windows)
+# and keep it up to date with built-in self-update (verifies SHA-256 & cleans up old binary):
+factory update --check
+factory update
+
 # Or build from a local clone
 cargo build --release
 

@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use factory_core::{
-    CleanOptions, CleanReport, FactoryEngine, FactoryEvent, WorkSpec, discover_repo_root,
-    run_doctor,
+    CleanOptions, CleanReport, FactoryEngine, FactoryEvent, UpdateOptions, UpdateReport,
+    UpdateStatus, WorkSpec, cleanup_stale_old_binary, discover_repo_root, run_doctor, run_update,
 };
 
 #[derive(Debug, Parser)]
@@ -165,10 +165,36 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Check for or install a newer release of `factory` and clean up the old binary
+    Update {
+        /// Check for updates without downloading or installing
+        #[arg(long)]
+        check: bool,
+
+        /// Include pre-releases (e.g. alpha/beta); enabled automatically on pre-release builds
+        #[arg(long)]
+        pre: bool,
+
+        /// Install a specific release tag (e.g. v0.1.0-alpha.2)
+        #[arg(long)]
+        version: Option<String>,
+
+        /// Reinstall even if already on the target version
+        #[arg(long)]
+        force: bool,
+
+        /// Output update report as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Best-effort cleanup of any `.old` binary left behind by a previous self-update (e.g. Windows)
+    let _ = cleanup_stale_old_binary();
+
     match run().await {
         Ok(code) => code,
         Err(err) => {
@@ -180,6 +206,31 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
+
+    if let Commands::Update {
+        check,
+        pre,
+        version,
+        force,
+        json,
+    } = cli.command
+    {
+        let opts = UpdateOptions {
+            check_only: check,
+            include_prereleases: pre,
+            target_version: version,
+            force,
+            ..Default::default()
+        };
+        let report = run_update(opts).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print_update_report(&report);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let start_dir = match cli.repo {
         Some(p) => p,
         None => std::env::current_dir()?,
@@ -551,10 +602,47 @@ async fn run() -> Result<ExitCode> {
             }
         }
 
-        Commands::Doctor { .. } => unreachable!("handled before repo discovery"),
+        Commands::Doctor { .. } | Commands::Update { .. } => {
+            unreachable!("handled before repo discovery")
+        }
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_update_report(report: &UpdateReport) {
+    match report.status {
+        UpdateStatus::UpToDate => {
+            println!(
+                "factory {} is already up to date (latest: {}).",
+                report.current_version, report.target_version
+            );
+        }
+        UpdateStatus::UpdateAvailable => {
+            println!(
+                "Update available: {} -> {} ({})",
+                report.current_version, report.target_version, report.tag_name
+            );
+            println!("Run `factory update` to install.");
+        }
+        UpdateStatus::Updated => {
+            println!(
+                "Updated factory: {} -> {} ({})",
+                report.current_version, report.target_version, report.tag_name
+            );
+            if let Some(exe) = &report.exe_path {
+                println!("Installed at: {}", exe.display());
+            }
+            if report.cleaned_old_binary {
+                println!("Cleaned up previous binary.");
+            } else if let Some(pending) = &report.pending_old_cleanup {
+                println!(
+                    "Previous binary moved to {} and will be removed automatically on next run.",
+                    pending.display()
+                );
+            }
+        }
+    }
 }
 
 fn format_progress_line(event: &FactoryEvent) -> String {

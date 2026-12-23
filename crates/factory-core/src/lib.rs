@@ -11,6 +11,7 @@ pub mod process;
 pub mod sandbox;
 pub mod spec;
 pub mod store;
+pub mod update;
 pub mod verifier;
 pub mod worker;
 
@@ -28,5 +29,6 @@ pub use model::{
 pub use sandbox::{GitWorktreeSandbox, Sandbox, SandboxHandle, discover_repo_root};
 pub use spec::{WorkSpec, validate_task_id};
 pub use store::SqliteStore;
+pub use update::{UpdateOptions, UpdateReport, UpdateStatus, cleanup_stale_old_binary, run_update};
 pub use verifier::{ShellVerifier, Verifier};
 pub use worker::{CliWorker, Worker, WorkerOutcome, WorkerRequest};
