@@ -164,8 +164,23 @@ impl Sandbox for GitWorktreeSandbox {
     }
 }
 
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path
+}
+
 pub fn discover_repo_root(start: &Path) -> Result<PathBuf> {
-    let mut cur = start.canonicalize()?;
+    let mut cur = strip_windows_verbatim(start.canonicalize()?);
     loop {
         if cur.join(".git").exists() {
             return Ok(cur);

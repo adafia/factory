@@ -342,7 +342,7 @@ fn cli_clean_dry_run_real_cleanup_all_logs_and_json() {
     );
 
     // 4. Orphaned worktree + orphaned log dir
-    let canon_repo = repo.path().canonicalize().unwrap();
+    let canon_repo = factory_core::discover_repo_root(repo.path()).unwrap();
     let wt_dir = cfg.worktrees_dir(&canon_repo);
     let logs_dir = cfg.logs_dir(&canon_repo);
     let orphan_wt = wt_dir.join("orphan-dir");
