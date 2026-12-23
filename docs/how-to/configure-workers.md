@@ -68,10 +68,10 @@ Every worker also receives these environment variables automatically:
 
 ## Choose a Different Worker Per Task
 
-In a spec's frontmatter:
+In a spec's YAML frontmatter:
 
-```toml
-worker = "agy-fast"
+```yaml
+worker: agy-fast
 ```
 
 Or on the CLI when enqueueing:

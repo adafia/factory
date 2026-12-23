@@ -33,11 +33,11 @@ Runs preflight diagnostics on the repository and local environment (`git_reposit
 ---
 
 ### `factory add [SPEC]`
-Enqueues a new work item into SQLite. Accepts a Markdown (`+++` TOML frontmatter or `# Title`) or `.toml` spec file, inline flags, or both (inline flags override/extend fields from `[SPEC]`). Validates task ID format (`[a-z0-9][a-z0-9_-]*`, 1..=64 chars) and `depends_on` DAG invariants before inserting.
+Enqueues a new work item into SQLite. Accepts a Markdown (`---` YAML frontmatter or `# Title`), `.yaml`/`.yml`, or `.toml` spec file, inline flags, or both (inline flags override/extend fields from `[SPEC]`). Validates task ID format (`[a-z0-9][a-z0-9_-]*`, 1..=64 chars) and `depends_on` DAG invariants before inserting.
 
 | Argument / Option | Description |
 |---|---|
-| `[SPEC]` | Optional path to a spec file (`.md` or `.toml`). |
+| `[SPEC]` | Optional path to a spec file (`.md`, `.yaml`/`.yml`, or `.toml`). |
 | `--id <ID>` | Explicit task ID (auto-generated slug + short UUID if omitted). |
 | `--title <TITLE>` | Task title (required if `[SPEC]` is omitted). |
 | `--prompt <TEXT>` | Task description / prompt body. |

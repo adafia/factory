@@ -15,7 +15,7 @@ Full documentation is organized in [`docs/`](docs/README.md):
 
 | Primitive | Module | Role |
 |---|---|---|
-| **Specification (Intent)** | `factory_core::spec` | Markdown (`+++` TOML frontmatter) or TOML task specs with strict ID validation, acceptance criteria, budgets, and dependencies |
+| **Specification (Intent)** | `factory_core::spec` | Markdown (`---` YAML frontmatter), YAML, or TOML task specs with strict ID validation, acceptance criteria, budgets, and dependencies |
 | **Context & Memory** | `factory_core::context` | Assembles repo steering files (`AGENTS.md`, `CLAUDE.md`), task spec, and prior verifier/human feedback (never leaks holdouts) |
 | **Sandbox** | `factory_core::sandbox` | `Sandbox` trait + `GitWorktreeSandbox` for isolated per-task git worktrees & branches |
 | **Worker** | `factory_core::worker` & `process` | `Worker` trait + `CliWorker` adapters for `agy`, `claude`, `codex`, `gemini`, and custom `shell` commands with process-group timeout cleanup |
@@ -60,20 +60,18 @@ factory clean --dry-run
 ## Spec Format (`spec.md`)
 
 ```markdown
-+++
-id = "add-health-endpoint"
-title = "Add /health endpoint"
-depends_on = []
-max_attempts = 3
-acceptance_criteria = [
-  "GET /health returns 200 OK",
-  "Covered by unit tests"
-]
-
-[[holdout_checks]]
-name = "acceptance-health"
-command = "sh $FACTORY_HOLDOUT_DIR/check_health.sh"
-+++
+---
+id: add-health-endpoint
+title: Add /health endpoint
+depends_on: []
+max_attempts: 3
+acceptance_criteria:
+  - GET /health returns 200 OK
+  - Covered by unit tests
+holdout_checks:
+  - name: acceptance-health
+    command: sh "$FACTORY_HOLDOUT_DIR/check_health.sh"
+---
 
 Implement a lightweight `/health` endpoint returning JSON `{"status":"ok"}`.
 ```

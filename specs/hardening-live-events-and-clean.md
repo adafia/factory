@@ -1,22 +1,21 @@
-+++
-id = "live-events-and-clean"
-title = "Stream live lifecycle progress during run/watch and add `factory clean`"
-depends_on = ["dag-and-locking"]
-max_attempts = 3
-timeout_secs = 600
-acceptance_criteria = [
-  "Adds an event observer callback on `FactoryEngine` so `factory run` and `factory watch` stream live timestamped phase updates to stderr (with `--quiet` to suppress)",
-  "Implements `FactoryEngine::clean(options)` returning a serializable `CleanReport` in `factory-core`",
-  "Adds `factory clean [--dry-run] [--all-logs] [--json]` subcommand to `factory-cli`",
-  "Safely removes orphaned or terminal (`done`/`cancelled`) worktrees and prunes git worktree metadata, never deleting worktrees of active (`queued`, `preparing`, `running`, `verifying`, `awaiting_approval`, `integrating`) tasks",
-  "Adds unit and CLI integration tests for live event callbacks and `factory clean` (both `--dry-run` and real cleanup)"
-]
-
-[[holdout_checks]]
-name = "live-events-and-clean-acceptance"
-command = "sh \"$FACTORY_HOLDOUT_DIR/check_live_events_and_clean.sh\""
-timeout_secs = 300
-+++
+---
+id: live-events-and-clean
+title: "Stream live lifecycle progress during run/watch and add `factory clean`"
+depends_on:
+  - dag-and-locking
+max_attempts: 3
+timeout_secs: 600
+acceptance_criteria:
+  - "Adds an event observer callback on `FactoryEngine` so `factory run` and `factory watch` stream live timestamped phase updates to stderr (with `--quiet` to suppress)"
+  - "Implements `FactoryEngine::clean(options)` returning a serializable `CleanReport` in `factory-core`"
+  - "Adds `factory clean [--dry-run] [--all-logs] [--json]` subcommand to `factory-cli`"
+  - "Safely removes orphaned or terminal (`done`/`cancelled`) worktrees and prunes git worktree metadata, never deleting worktrees of active (`queued`, `preparing`, `running`, `verifying`, `awaiting_approval`, `integrating`) tasks"
+  - "Adds unit and CLI integration tests for live event callbacks and `factory clean` (both `--dry-run` and real cleanup)"
+holdout_checks:
+  - name: live-events-and-clean-acceptance
+    command: sh "$FACTORY_HOLDOUT_DIR/check_live_events_and_clean.sh"
+    timeout_secs: 300
+---
 
 Improve operator visibility during long runs and add safe housekeeping for worktrees and logs.
 

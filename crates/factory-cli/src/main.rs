@@ -36,7 +36,7 @@ enum Commands {
 
     /// Enqueue a work item from a spec file or inline flags
     Add {
-        /// Path to a Markdown (with +++ TOML frontmatter) or TOML spec file
+        /// Path to a Markdown (with --- YAML frontmatter), YAML, or TOML spec file
         spec: Option<PathBuf>,
 
         /// Explicit task ID

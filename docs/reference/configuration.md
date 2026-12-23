@@ -80,17 +80,18 @@ Built-in fallback profiles exist for `"agy"`, `"claude"`, `"codex"`, and `"gemin
 
 ## Spec File Format (`WorkSpec`)
 
-Three formats are supported by `factory add <file>`:
-1. **Markdown with `+++` TOML frontmatter** (recommended): frontmatter fields below + Markdown body as `description`.
-2. **TOML file (`.toml`)**: full `WorkSpec` struct directly in TOML (including `description`).
-3. **Plain Markdown (`.md`)**: first `# Heading` becomes `title`; remaining lines become `description`.
+Four formats are supported by `factory add <file>`:
+1. **Markdown with `---` YAML frontmatter** (recommended): YAML frontmatter fields below + Markdown body as `description`. If `title` is omitted in YAML, a leading `# Heading` in the Markdown body is used.
+2. **YAML file (`.yaml` / `.yml`)**: full `WorkSpec` struct directly in YAML.
+3. **TOML file (`.toml`)**: full `WorkSpec` struct directly in TOML (including `description`).
+4. **Plain Markdown (`.md`)**: first `# Heading` becomes `title`; remaining lines become `description`.
 
 ### Spec Fields
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `id` | string | No | Unique task ID (`1..=64` chars matching `[a-z0-9][a-z0-9_-]*`; auto-slugged + 6-char UUID if omitted). |
-| `title` | string | Yes | Concise task title. |
+| `title` | string | Yes* | Concise task title (*optional in YAML frontmatter if the Markdown body starts with `# Title`). |
 | `description` | string | No | Detailed requirements (Markdown body in frontmatter format). |
 | `acceptance_criteria` | list[string] | No | Bullet list injected into worker prompt. |
 | `base_branch` | string | No | Overrides `factory.base_branch`. |

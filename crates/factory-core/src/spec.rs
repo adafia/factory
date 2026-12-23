@@ -79,7 +79,8 @@ pub struct WorkSpec {
 struct SpecFrontmatter {
     #[serde(default)]
     id: Option<String>,
-    title: String,
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     acceptance_criteria: Vec<String>,
     #[serde(default)]
@@ -99,32 +100,58 @@ struct SpecFrontmatter {
 }
 
 impl WorkSpec {
-    /// Load a spec from a `.md` (with `+++` TOML frontmatter) or `.toml` file.
+    /// Load a spec from a `.md` (with `---` YAML frontmatter or `# Title` heading),
+    /// `.yaml`/`.yml`, or `.toml` file.
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
-        if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-            let spec: Self = toml::from_str(&raw)?;
-            return Ok(spec);
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("toml") => Ok(toml::from_str(&raw)?),
+            Some("yaml" | "yml") => Ok(serde_yaml_ng::from_str(&raw)?),
+            _ => Self::parse_markdown(&raw),
         }
-        Self::parse_markdown(&raw)
     }
 
     pub fn parse_markdown(input: &str) -> Result<Self> {
-        let trimmed = input.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("+++") {
-            let rest = rest.trim_start_matches(['\r', '\n']);
-            let end_idx = rest.find("\n+++").ok_or_else(|| {
-                FactoryError::SpecParse(
-                    "unterminated TOML frontmatter (expected closing `+++`)".to_string(),
-                )
-            })?;
-            let fm_str = &rest[..end_idx];
-            let body = rest[end_idx + 4..].trim().to_string();
-            let fm: SpecFrontmatter = toml::from_str(fm_str)?;
+        let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input).trim_start();
+        let mut lines = trimmed.lines();
+        let first_line = lines
+            .next()
+            .ok_or_else(|| FactoryError::SpecParse("empty spec file".to_string()))?;
+
+        if first_line.trim_end() == "---" {
+            let mut fm_lines = Vec::new();
+            let mut closed = false;
+            for line in lines.by_ref() {
+                if matches!(line.trim_end(), "---" | "...") {
+                    closed = true;
+                    break;
+                }
+                fm_lines.push(line);
+            }
+            if !closed {
+                return Err(FactoryError::SpecParse(
+                    "unterminated YAML frontmatter (expected closing `---`)".to_string(),
+                ));
+            }
+            let fm_str = fm_lines.join("\n");
+            let fm: SpecFrontmatter = serde_yaml_ng::from_str(&fm_str)?;
+            let raw_body = lines.collect::<Vec<_>>().join("\n");
+            let body = raw_body.trim();
+
+            let (title, description) = match fm.title.filter(|t| !t.trim().is_empty()) {
+                Some(t) => (t, body.to_string()),
+                None => extract_heading_title(body).ok_or_else(|| {
+                    FactoryError::SpecParse(
+                        "spec frontmatter must include `title` or body must begin with a `# Title` heading"
+                            .to_string(),
+                    )
+                })?,
+            };
+
             return Ok(Self {
                 id: fm.id,
-                title: fm.title,
-                description: body,
+                title,
+                description,
                 acceptance_criteria: fm.acceptance_criteria,
                 base_branch: fm.base_branch,
                 worker: fm.worker,
@@ -137,17 +164,12 @@ impl WorkSpec {
         }
 
         // Plain markdown fallback: first `# Title` line becomes title, rest is description
-        let mut lines = trimmed.lines();
-        let first = lines
-            .next()
-            .ok_or_else(|| FactoryError::SpecParse("empty spec file".to_string()))?;
-        let title = first.trim_start_matches('#').trim().to_string();
-        if title.is_empty() {
-            return Err(FactoryError::SpecParse(
-                "spec must start with `+++` TOML frontmatter or a `# Title` heading".to_string(),
-            ));
-        }
-        let description = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+        let (title, description) = extract_heading_title(trimmed).ok_or_else(|| {
+            FactoryError::SpecParse(
+                "spec must start with `---` YAML frontmatter or a `# Title` heading".to_string(),
+            )
+        })?;
+
         Ok(Self {
             id: None,
             title,
@@ -214,6 +236,18 @@ impl WorkSpec {
     }
 }
 
+fn extract_heading_title(input: &str) -> Option<(String, String)> {
+    let mut lines = input.trim_start().lines();
+    let first = lines.next()?;
+    let heading = first.strip_prefix('#')?;
+    let title = heading.trim_start_matches('#').trim();
+    if title.is_empty() {
+        return None;
+    }
+    let description = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+    Some((title.to_string(), description))
+}
+
 fn slugify_id(title: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;
@@ -245,13 +279,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_toml_frontmatter_markdown() {
-        let md = r#"+++
-id = "health-check"
-title = "Add health endpoint"
-depends_on = ["router"]
-acceptance_criteria = ["GET /health returns 200"]
-+++
+    fn parses_yaml_frontmatter_markdown() {
+        let md = r#"---
+id: health-check
+title: Add health endpoint
+depends_on:
+  - router
+acceptance_criteria:
+  - GET /health returns 200
+holdout_checks:
+  - name: health-acceptance
+    command: sh "$FACTORY_HOLDOUT_DIR/check_health.sh"
+    timeout_secs: 120
+---
 
 Implement a lightweight health endpoint.
 "#;
@@ -260,7 +300,35 @@ Implement a lightweight health endpoint.
         assert_eq!(spec.title, "Add health endpoint");
         assert_eq!(spec.depends_on, vec!["router"]);
         assert_eq!(spec.acceptance_criteria, vec!["GET /health returns 200"]);
+        assert_eq!(spec.holdout_checks.len(), 1);
+        assert_eq!(spec.holdout_checks[0].name, "health-acceptance");
+        assert_eq!(spec.holdout_checks[0].timeout_secs, 120);
         assert_eq!(spec.description, "Implement a lightweight health endpoint.");
+    }
+
+    #[test]
+    fn parses_yaml_frontmatter_with_title_from_heading_and_crlf() {
+        let md = "---\r\nid: crlf-task\r\nmax_attempts: 2\r\n---\r\n\r\n# Heading Title\r\n\r\nBody text.\r\n";
+        let spec = WorkSpec::parse_markdown(md).unwrap();
+        assert_eq!(spec.id.as_deref(), Some("crlf-task"));
+        assert_eq!(spec.title, "Heading Title");
+        assert_eq!(spec.max_attempts, Some(2));
+        assert_eq!(spec.description, "Body text.");
+    }
+
+    #[test]
+    fn rejects_legacy_plus_frontmatter_and_unterminated_yaml() {
+        let legacy = "+++\nid = \"old\"\ntitle = \"Old\"\n+++\n\nBody\n";
+        assert!(matches!(
+            WorkSpec::parse_markdown(legacy),
+            Err(FactoryError::SpecParse(_))
+        ));
+
+        let unterminated = "---\nid: broken\ntitle: Missing close\n\nBody\n";
+        assert!(matches!(
+            WorkSpec::parse_markdown(unterminated),
+            Err(FactoryError::SpecParse(_))
+        ));
     }
 
     #[test]
@@ -269,6 +337,25 @@ Implement a lightweight health endpoint.
         let spec = WorkSpec::parse_markdown(md).unwrap();
         assert_eq!(spec.title, "Fix bug");
         assert_eq!(spec.description, "Handle empty input cleanly.");
+    }
+
+    #[test]
+    fn parses_all_repository_spec_files() {
+        let specs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
+        let mut count = 0;
+        for entry in std::fs::read_dir(&specs_dir).expect("specs/ dir should exist") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                let spec = WorkSpec::from_file(&path)
+                    .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+                assert!(!spec.title.trim().is_empty());
+                if let Some(id) = &spec.id {
+                    validate_task_id(id).unwrap();
+                }
+                count += 1;
+            }
+        }
+        assert!(count >= 5, "expected at least 5 repo specs, found {count}");
     }
 
     #[test]

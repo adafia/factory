@@ -16,6 +16,9 @@ pub enum FactoryError {
     #[error("TOML serialize error: {0}")]
     TomlSer(#[from] toml::ser::Error),
 
+    #[error("YAML parse error: {0}")]
+    YamlDe(#[from] serde_yaml_ng::Error),
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 

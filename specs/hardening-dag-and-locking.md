@@ -1,22 +1,21 @@
-+++
-id = "dag-and-locking"
-title = "Add DAG validation, atomic single-task claiming, and watch daemon lockfile"
-depends_on = ["task-id-validation"]
-max_attempts = 3
-timeout_secs = 600
-acceptance_criteria = [
-  "Validates `depends_on` on enqueue: rejects self-dependencies, unknown task IDs, and cycles",
-  "Atomically claims tasks in `FactoryEngine::run_task` (`SqliteStore::claim_task`) so concurrent invocations cannot run the same task twice",
-  "Acquires an exclusive lockfile (`.factory/watch.lock`) in `FactoryEngine::watch`, rejecting a second concurrent watcher while automatically cleaning up stale lockfiles from dead PIDs",
-  "Detects blocked queued tasks in `drain_queue` (e.g. waiting on a failed or cancelled dependency) and logs a clear `engine.blocked` event",
-  "Adds unit and integration tests for DAG validation, atomic claim contention, and watch lock exclusivity"
-]
-
-[[holdout_checks]]
-name = "dag-and-locking-acceptance"
-command = "sh \"$FACTORY_HOLDOUT_DIR/check_dag_and_locking.sh\""
-timeout_secs = 300
-+++
+---
+id: dag-and-locking
+title: Add DAG validation, atomic single-task claiming, and watch daemon lockfile
+depends_on:
+  - task-id-validation
+max_attempts: 3
+timeout_secs: 600
+acceptance_criteria:
+  - "Validates `depends_on` on enqueue: rejects self-dependencies, unknown task IDs, and cycles"
+  - "Atomically claims tasks in `FactoryEngine::run_task` (`SqliteStore::claim_task`) so concurrent invocations cannot run the same task twice"
+  - "Acquires an exclusive lockfile (`.factory/watch.lock`) in `FactoryEngine::watch`, rejecting a second concurrent watcher while automatically cleaning up stale lockfiles from dead PIDs"
+  - "Detects blocked queued tasks in `drain_queue` (e.g. waiting on a failed or cancelled dependency) and logs a clear `engine.blocked` event"
+  - Adds unit and integration tests for DAG validation, atomic claim contention, and watch lock exclusivity
+holdout_checks:
+  - name: dag-and-locking-acceptance
+    command: sh "$FACTORY_HOLDOUT_DIR/check_dag_and_locking.sh"
+    timeout_secs: 300
+---
 
 Harden the orchestrator (`FactoryEngine` and `SqliteStore`) against invalid dependency graphs and concurrent execution races.
 

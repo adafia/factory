@@ -118,7 +118,7 @@ factory watch --concurrency 2 --poll-ms 2000
 
 To skip the human gate and auto-integrate as soon as all repo and holdout checks pass:
 
-- **Per task**: pass `--auto-approve` to `factory add`, or set `require_approval = false` in the spec frontmatter.
+- **Per task**: pass `--auto-approve` to `factory add`, or set `require_approval: false` in the spec frontmatter.
 - **Globally**: set `require_approval = false` under `[policy]` in `factory.toml`.
 
 If you want autonomous execution *without* merging directly into `main`, set:

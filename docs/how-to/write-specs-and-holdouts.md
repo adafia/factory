@@ -2,27 +2,25 @@
 
 Use specs to describe **what** must be true without micromanaging line-by-line edits, and use holdout checks to verify behavior independently of the worker.
 
-## Write a Markdown Spec with TOML Frontmatter
+## Write a Markdown Spec with YAML Frontmatter
 
-Create a file such as `specs/add-clean.md` with `+++` delimiters around TOML frontmatter:
+Create a file such as `specs/add-clean.md` with standard `---` YAML frontmatter (rendered natively as a metadata table on GitHub):
 
 ```markdown
-+++
-id = "add-clean"
-title = "Add `factory clean` command"
-max_attempts = 3
-timeout_secs = 600
-acceptance_criteria = [
-  "Prunes orphaned git worktrees under .factory/worktrees",
-  "Supports --dry-run to preview deletions without modifying disk",
-  "Includes tests covering dry-run and real cleanup"
-]
-
-[[holdout_checks]]
-name = "clean-acceptance"
-command = "sh \"$FACTORY_HOLDOUT_DIR/check_clean.sh\""
-timeout_secs = 120
-+++
+---
+id: add-clean
+title: "Add `factory clean` command"
+max_attempts: 3
+timeout_secs: 600
+acceptance_criteria:
+  - Prunes orphaned git worktrees under .factory/worktrees
+  - Supports --dry-run to preview deletions without modifying disk
+  - Includes tests covering dry-run and real cleanup
+holdout_checks:
+  - name: clean-acceptance
+    command: sh "$FACTORY_HOLDOUT_DIR/check_clean.sh"
+    timeout_secs: 120
+---
 
 Implement a `factory clean` subcommand that removes stale worktrees and
 old attempt logs for completed or cancelled tasks.
@@ -34,7 +32,7 @@ Enqueue it with:
 factory add specs/add-clean.md
 ```
 
-> **Tip:** Plain Markdown files (starting with `# Title`) and `.toml` spec files are also accepted. You can also skip files completely and pass `--title`, `--prompt`, `--criteria`, and `--depends-on` flags to `factory add`.
+> **Tip:** Plain Markdown files (starting with `# Title`), standalone `.yaml`/`.yml`, and `.toml` spec files are also accepted. If `title` is omitted in YAML frontmatter, `factory` falls back to a leading `# Heading` in the Markdown body. You can also skip files completely and pass `--title`, `--prompt`, `--criteria`, and `--depends-on` flags to `factory add`.
 >
 > **Task ID rules:** Explicit IDs must be `1..=64` characters matching `[a-z0-9][a-z0-9_-]*` (no uppercase, spaces, slashes, `..`, or leading `-`/`_`). Invalid IDs are rejected before touching SQLite or the filesystem.
 
@@ -43,11 +41,12 @@ factory add specs/add-clean.md
 To make Task B wait until Task A has been verified and merged into the base branch, enqueue Task A first, then list Task A's ID in Task B's `depends_on`:
 
 ```markdown
-+++
-id = "add-watch-specs"
-title = "Auto-enqueue specs from specs/ directory"
-depends_on = ["add-clean"]
-+++
+---
+id: add-watch-specs
+title: Auto-enqueue specs from specs/ directory
+depends_on:
+  - add-clean
+---
 ...
 ```
 
@@ -78,12 +77,12 @@ Holdout checks let you test end-to-end behavior **without letting the worker see
    EOF
    chmod +x .factory/holdouts/check_clean.sh
    ```
-2. Reference it either globally in `factory.toml` under `[[verification.holdout_checks]]` or per-task in the spec frontmatter:
-   ```toml
-   [[holdout_checks]]
-   name = "clean-acceptance"
-   command = "sh \"$FACTORY_HOLDOUT_DIR/check_clean.sh\""
-   timeout_secs = 120
+2. Reference it either globally in `factory.toml` under `[[verification.holdout_checks]]` or per-task in the spec's YAML frontmatter:
+   ```yaml
+   holdout_checks:
+     - name: clean-acceptance
+       command: sh "$FACTORY_HOLDOUT_DIR/check_clean.sh"
+       timeout_secs: 120
    ```
 3. Ensure `.factory/` is in `.gitignore` so worktrees do not contain holdout files.
 

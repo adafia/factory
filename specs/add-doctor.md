@@ -1,22 +1,20 @@
-+++
-id = "add-doctor"
-title = "Add `factory doctor` preflight diagnostics command"
-max_attempts = 3
-timeout_secs = 600
-acceptance_criteria = [
-  "Implements a structured DoctorReport and preflight runner in factory-core",
-  "Checks: git repository & working tree, factory.toml validity, base branch existence, SQLite state store accessibility, and configured default worker binary availability on PATH",
-  "Adds `factory doctor [--json]` subcommand to factory-cli",
-  "Prints a readable status report by default and structured JSON when `--json` is passed",
-  "Exits with code 0 when all checks pass and non-zero when any required check fails",
-  "Includes unit and/or integration tests covering both healthy and failing diagnostics"
-]
-
-[[holdout_checks]]
-name = "doctor-acceptance"
-command = "sh \"$FACTORY_HOLDOUT_DIR/check_doctor.sh\""
-timeout_secs = 300
-+++
+---
+id: add-doctor
+title: "Add `factory doctor` preflight diagnostics command"
+max_attempts: 3
+timeout_secs: 600
+acceptance_criteria:
+  - Implements a structured DoctorReport and preflight runner in factory-core
+  - "Checks: git repository & working tree, factory.toml validity, base branch existence, SQLite state store accessibility, and configured default worker binary availability on PATH"
+  - "Adds `factory doctor [--json]` subcommand to factory-cli"
+  - "Prints a readable status report by default and structured JSON when `--json` is passed"
+  - Exits with code 0 when all checks pass and non-zero when any required check fails
+  - Includes unit and/or integration tests covering both healthy and failing diagnostics
+holdout_checks:
+  - name: doctor-acceptance
+    command: sh "$FACTORY_HOLDOUT_DIR/check_doctor.sh"
+    timeout_secs: 300
+---
 
 Add a `factory doctor` preflight diagnostics command so users can verify their repository and local environment are ready before running tasks.
 

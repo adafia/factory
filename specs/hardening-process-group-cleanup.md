@@ -1,20 +1,18 @@
-+++
-id = "process-group-cleanup"
-title = "Terminate entire child process groups on worker and verifier timeouts"
-max_attempts = 3
-timeout_secs = 600
-acceptance_criteria = [
-  "Spawns worker and verifier subprocesses in their own Unix process group (`process_group(0)`)",
-  "On timeout, terminates the entire child process group (SIGTERM followed by brief grace period and SIGKILL) and reaps the child",
-  "Works without adding any new external crate dependencies or unsafe blocks",
-  "Adds an integration test proving grandchild processes spawned by a timed-out worker or verifier check do not survive after timeout"
-]
-
-[[holdout_checks]]
-name = "process-group-cleanup-acceptance"
-command = "sh \"$FACTORY_HOLDOUT_DIR/check_process_group_cleanup.sh\""
-timeout_secs = 300
-+++
+---
+id: process-group-cleanup
+title: Terminate entire child process groups on worker and verifier timeouts
+max_attempts: 3
+timeout_secs: 600
+acceptance_criteria:
+  - "Spawns worker and verifier subprocesses in their own Unix process group (`process_group(0)`)"
+  - On timeout, terminates the entire child process group (SIGTERM followed by brief grace period and SIGKILL) and reaps the child
+  - Works without adding any new external crate dependencies or unsafe blocks
+  - Adds an integration test proving grandchild processes spawned by a timed-out worker or verifier check do not survive after timeout
+holdout_checks:
+  - name: process-group-cleanup-acceptance
+    command: sh "$FACTORY_HOLDOUT_DIR/check_process_group_cleanup.sh"
+    timeout_secs: 300
+---
 
 Currently `CliWorker` and `ShellVerifier` use `Command::output()` with `kill_on_drop(true)`. When a `sh -c` check or CLI worker times out, `kill_on_drop` only kills the direct child PID and can leave grandchild processes (compilers, test servers, subshells) orphaned in the background.
 
