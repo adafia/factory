@@ -6,7 +6,7 @@ A local-first, Rust-powered agentic software factory that turns structured specs
 
 Full documentation is organized in [`docs/`](docs/README.md):
 
-- **Tutorials**: [Your First Run](docs/tutorials/first-task.md) · [Dogfooding with `agy`](docs/tutorials/dogfooding-with-agy.md)
+- **Tutorials**: [Your First Run](docs/tutorials/first-task.md)
 - **How-To Guides**: [Specs & Holdouts](docs/how-to/write-specs-and-holdouts.md) · [Configure Workers](docs/how-to/configure-workers.md) · [Human Gates, Watch & Cleanup](docs/how-to/operate-human-gates-and-watch.md)
 - **Reference**: [CLI Commands](docs/reference/cli.md) · [Configuration & Specs](docs/reference/configuration.md) · [State Machine & Storage](docs/reference/state-machine-and-storage.md)
 - **Explanation**: [Architecture & 9 Primitives](docs/explanation/architecture-and-primitives.md) · [Isolation & Trust Boundaries](docs/explanation/isolation-and-trust-boundaries.md)

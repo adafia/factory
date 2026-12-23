@@ -12,7 +12,7 @@ Welcome to the **`factory`** documentation, organized with the **[Diátaxis](htt
 | **Understand why it's built this way** | **[Explanation](#explanation)** | Architecture, primitives, and trust boundaries |
 
 > **New to this repository?**
-> Start with **[Architecture & Primitives](explanation/architecture-and-primitives.md)** for a 5-minute mental model, then follow **[Your First Software Factory Run](tutorials/first-task.md)** or **[Dogfooding `factory` on Itself with `agy`](tutorials/dogfooding-with-agy.md)**.
+> Start with **[Architecture & Primitives](explanation/architecture-and-primitives.md)** for a 5-minute mental model, then follow **[Your First Software Factory Run](tutorials/first-task.md)**.
 
 ---
 
@@ -21,7 +21,6 @@ Welcome to the **`factory`** documentation, organized with the **[Diátaxis](htt
 *Learning-oriented, hands-on walkthroughs.*
 
 - [Your First Software Factory Run](tutorials/first-task.md) — Run a complete spec → sandbox → worker → verifier → human gate → merge cycle on a throwaway repo with zero LLM cost.
-- [Dogfooding `factory` on Itself with `agy`](tutorials/dogfooding-with-agy.md) — See how this repository uses `factory` + `agy` to build new features onto itself.
 
 ## How-To Guides
 

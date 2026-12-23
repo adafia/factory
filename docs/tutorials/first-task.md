@@ -136,4 +136,4 @@ git log --oneline -n 3
 
 ## What You Learned
 
-You just ran the entire closed loop (`Intent → Sandbox → Context → Worker → Verification → Human Gate → Integrator`). Next, see how this exact loop works with a real AI coding worker in [Dogfooding `factory` on Itself with `agy`](dogfooding-with-agy.md).
+You just ran the entire closed loop (`Intent → Sandbox → Context → Worker → Verification → Human Gate → Integrator`). Next, wire up a real coding agent in [Configure Workers](../how-to/configure-workers.md) or learn how to write specs with hidden acceptance checks in [Write Specs, Dependencies, and Holdout Checks](../how-to/write-specs-and-holdouts.md).
