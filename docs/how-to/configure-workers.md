@@ -1,8 +1,26 @@
 # How-To: Configure Workers
 
-`factory` treats coding agents as pluggable subprocesses behind the `Worker` trait. You can configure multiple profiles in `factory.toml` and pick one as the default or override it per task.
+`factory` treats coding agents as pluggable subprocesses behind the `Worker` trait. During `factory init`, `factory` scans `PATH` for installed coding CLIs (`agy`, `claude`, `codex`, `gemini`) and automatically selects the first available one with non-interactive flags.
 
-## Use a Built-In Coding CLI Worker
+## Select a Worker During Init
+
+```bash
+factory init                 # auto-detects installed CLI (agy, claude, codex, gemini)
+factory init --worker claude # explicitly select a worker
+```
+
+## Personal Worker Override in Shared Repos (`factory.local.toml`)
+
+If a team commits a shared `factory.toml` at the repo root with `worker.default = "claude"`, you can privately override it to `agy` (or any other profile) without touching the shared config by creating `<data_dir>/repos/<repo-key>/factory.local.toml`:
+
+```toml
+[worker]
+default = "agy"
+```
+
+`factory` automatically deep-merges `factory.local.toml` on top of the repo's `factory.toml`. Run `factory doctor` to confirm the overlay is active.
+
+## Configure Built-In Coding CLI Profiles
 
 Four CLI adapters are built in (`agy`, `claude`, `codex`, `gemini`):
 
@@ -33,7 +51,7 @@ How each `kind` invokes its binary:
 | `claude` | `claude` | `claude <args...> -p <prompt>` |
 | `codex` | `codex` | `codex exec <args...> <prompt>` |
 | `gemini` | `gemini` | `gemini <args...> -p <prompt>` |
-| `shell` | `sh` | `<command> <args...>` (with template placeholders expanded) |
+| `shell` | `sh` (Unix) / `cmd` (Windows) | `<command> <args...>` (with template placeholders expanded) |
 
 ## Override Binary Path, Environment Variables, or Timeout
 
@@ -74,8 +92,9 @@ In a spec's YAML frontmatter:
 worker: agy-fast
 ```
 
-Or on the CLI when enqueueing:
+Or on the CLI when running `intake` or `add`:
 
 ```bash
+factory intake stories/auth.md --worker claude
 factory add specs/my-task.md --worker claude
 ```
