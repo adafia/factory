@@ -7,6 +7,7 @@ pub mod error;
 pub mod git;
 pub mod integrator;
 pub mod model;
+pub mod paths;
 pub mod process;
 pub mod sandbox;
 pub mod spec;
@@ -15,7 +16,10 @@ pub mod update;
 pub mod verifier;
 pub mod worker;
 
-pub use clean::{CleanOptions, CleanReport};
+pub use clean::{
+    CleanOptions, CleanReport, GlobalCleanOptions, GlobalCleanReport, RepoDiskUsage, clean_global,
+    clean_global_in, prune_expired_artifacts,
+};
 pub use config::{CheckSpec, FactoryConfig, IntegrationMode, WorkerKind, WorkerProfile};
 pub use context::ContextAssembler;
 pub use doctor::{DoctorCheck, DoctorReport, DoctorStatus, run_doctor};
@@ -25,6 +29,10 @@ pub use integrator::{GitIntegrator, IntegrationOutcome, Integrator};
 pub use model::{
     AttemptRecord, AttemptStatus, CheckResult, CheckTier, FactoryEvent, TaskStatus,
     VerificationReport, WorkItem,
+};
+pub use paths::{
+    RepoMetadata, RepoPaths, StorageMode, global_cache_dir, global_data_dir, repo_key_for,
+    repo_paths_for_mode, resolve_repo_paths,
 };
 pub use sandbox::{GitWorktreeSandbox, Sandbox, SandboxHandle, discover_repo_root};
 pub use spec::{WorkSpec, validate_task_id};

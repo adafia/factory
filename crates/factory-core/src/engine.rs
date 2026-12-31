@@ -14,6 +14,7 @@ use crate::error::{FactoryError, Result};
 use crate::git;
 use crate::integrator::{GitIntegrator, Integrator};
 use crate::model::{AttemptRecord, AttemptStatus, FactoryEvent, TaskStatus, WorkItem};
+use crate::paths::{RepoPaths, StorageMode, repo_paths_for_mode, resolve_repo_paths};
 use crate::sandbox::{GitWorktreeSandbox, Sandbox, SandboxHandle};
 use crate::spec::{WorkSpec, validate_task_id};
 use crate::store::SqliteStore;
@@ -38,13 +39,29 @@ pub struct FactoryEngine {
 
 impl FactoryEngine {
     pub fn open(repo_root: PathBuf) -> Result<Self> {
-        let config = FactoryConfig::load_from_repo(&repo_root)?;
-        Self::from_config(repo_root, config)
+        let paths = resolve_repo_paths(&repo_root)?;
+        let config = FactoryConfig::load_for_paths(&paths)?;
+        if paths.mode == StorageMode::Private || config.factory.state_dir.is_none() {
+            let _ = paths.touch_metadata();
+        }
+        Self::from_config_and_paths(repo_root, config, Some(paths))
     }
 
     pub fn from_config(repo_root: PathBuf, config: FactoryConfig) -> Result<Self> {
+        Self::from_config_and_paths(repo_root, config, None)
+    }
+
+    fn from_config_and_paths(
+        repo_root: PathBuf,
+        config: FactoryConfig,
+        paths: Option<RepoPaths>,
+    ) -> Result<Self> {
         let store = SqliteStore::open(&config.db_path(&repo_root))?;
-        let context = Arc::new(ContextAssembler::new(config.context.clone()));
+        let mut assembler = ContextAssembler::new(config.context.clone());
+        if let Some(ref repo_paths) = paths {
+            assembler = assembler.with_private_steering(repo_paths.private_steering_path());
+        }
+        let context = Arc::new(assembler);
         let sandbox: Arc<dyn Sandbox> =
             Arc::new(GitWorktreeSandbox::new(repo_root.clone(), &config));
         let verifier: Arc<dyn Verifier> = Arc::new(ShellVerifier::new(&repo_root, &config));
@@ -125,14 +142,30 @@ impl FactoryEngine {
         Ok(event)
     }
 
-    /// Initializes `factory.toml` and `.factory/` directories inside a git repository.
+    /// Initializes `factory` for a git repository in Private (zero-footprint) mode by default.
     pub async fn init_repo(repo_root: &Path, force: bool) -> Result<PathBuf> {
-        let cfg_path = repo_root.join(crate::config::DEFAULT_CONFIG_FILENAME);
-        if cfg_path.exists() && !force {
+        let paths = Self::init_repo_with_mode(repo_root, StorageMode::Private, force).await?;
+        Ok(paths.config_path)
+    }
+
+    /// Initializes `factory` in either `StorageMode::Private` (0 files added to repo; durable data
+    /// in OS data dir and disposable worktrees/logs in OS cache dir) or `StorageMode::Shared`
+    /// (`factory.toml` written at the repo root).
+    pub async fn init_repo_with_mode(
+        repo_root: &Path,
+        mode: StorageMode,
+        force: bool,
+    ) -> Result<RepoPaths> {
+        let paths = repo_paths_for_mode(repo_root, mode)?;
+        if paths.config_path.exists() && !force {
             return Err(FactoryError::Config(format!(
                 "{} already exists (pass --force to overwrite)",
-                cfg_path.display()
+                paths.config_path.display()
             )));
+        }
+
+        if let Some(parent) = paths.config_path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
 
         let detected_branch = git::current_branch(repo_root)
@@ -141,19 +174,27 @@ impl FactoryEngine {
             .filter(|b| !b.is_empty() && b != "HEAD")
             .unwrap_or_else(|| "main".to_string());
 
-        let sample = FactoryConfig::sample_toml().replace(
+        let template = match mode {
+            StorageMode::Private => FactoryConfig::sample_private_toml(),
+            StorageMode::Shared => FactoryConfig::sample_toml().to_string(),
+        };
+        let rendered = template.replace(
             "base_branch = \"main\"",
             &format!("base_branch = \"{detected_branch}\""),
         );
-        std::fs::write(&cfg_path, sample)?;
+        std::fs::write(&paths.config_path, rendered)?;
+        paths.touch_metadata()?;
 
-        let cfg = FactoryConfig::load_from_repo(repo_root)?;
+        let cfg = FactoryConfig::load_for_paths(&paths)?;
         std::fs::create_dir_all(cfg.worktrees_dir(repo_root))?;
         std::fs::create_dir_all(cfg.logs_dir(repo_root))?;
         std::fs::create_dir_all(cfg.holdout_dir(repo_root))?;
+        if mode == StorageMode::Private {
+            std::fs::create_dir_all(paths.default_specs_dir())?;
+        }
         let _ = SqliteStore::open(&cfg.db_path(repo_root))?;
 
-        Ok(cfg_path)
+        Ok(paths)
     }
 
     pub fn enqueue(&self, spec: WorkSpec) -> Result<WorkItem> {
@@ -236,6 +277,9 @@ impl FactoryEngine {
     /// Runs a single task through the full loop:
     /// Sandbox -> Context -> Worker -> Verification -> (Human Gate) -> Integrator.
     pub async fn run_task(&self, task_id: &str) -> Result<WorkItem> {
+        let _ =
+            crate::clean::prune_expired_artifacts(&self.repo_root, &self.config, &self.store).await;
+
         let task = self.store.claim_task(task_id)?;
         self.execute_claimed_task(&task.id).await
     }
@@ -243,6 +287,8 @@ impl FactoryEngine {
     /// Drains all runnable tasks in dependency order with bounded concurrency.
     pub async fn drain_queue(&self, concurrency: usize) -> Result<Vec<WorkItem>> {
         let concurrency = concurrency.max(1);
+        let _ =
+            crate::clean::prune_expired_artifacts(&self.repo_root, &self.config, &self.store).await;
         let recovered = self.store.recover_interrupted_tasks()?;
         if recovered > 0 {
             self.record_event(
@@ -615,13 +661,10 @@ impl FactoryEngine {
                 None,
             )?;
 
-            // Commit any uncommitted edits so verification & diffs snapshot a clean commit
+            // Commit any uncommitted edits using a clean Conventional Commit subject line
             let _ = git::commit_all_if_dirty(
                 &handle.workdir,
-                &format!(
-                    "factory({}): attempt {} - {}",
-                    task.id, attempt_num, task.title
-                ),
+                &git::format_conventional_commit(&task.title),
             )
             .await;
 

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FactoryError, Result};
+use crate::paths::{RepoPaths, StorageMode, resolve_repo_paths};
 
 pub const DEFAULT_CONFIG_FILENAME: &str = "factory.toml";
 
@@ -21,19 +22,35 @@ pub struct FactoryConfig {
     pub integration: IntegrationSettings,
     #[serde(default)]
     pub policy: PolicySettings,
+    #[serde(default)]
+    pub retention: RetentionSettings,
 }
 
 impl FactoryConfig {
     pub fn load_from_repo(repo_root: &Path) -> Result<Self> {
-        let path = repo_root.join(DEFAULT_CONFIG_FILENAME);
-        if !path.exists() {
+        let paths = resolve_repo_paths(repo_root)?;
+        Self::load_for_paths(&paths)
+    }
+
+    /// Loads `factory.toml` for the resolved storage mode and, in Shared mode,
+    /// deep-merges `<data_dir>/repos/<key>/factory.local.toml` if present.
+    pub fn load_for_paths(paths: &RepoPaths) -> Result<Self> {
+        if !paths.config_path.exists() {
             return Err(FactoryError::Config(format!(
                 "missing {} (run `factory init` first)",
-                path.display()
+                paths.config_path.display()
             )));
         }
-        let raw = std::fs::read_to_string(&path)?;
-        let cfg: Self = toml::from_str(&raw)?;
+        let raw = std::fs::read_to_string(&paths.config_path)?;
+        let mut base_val: toml::Value = toml::from_str(&raw)?;
+
+        if paths.mode == StorageMode::Shared && paths.local_override_path.exists() {
+            let local_raw = std::fs::read_to_string(&paths.local_override_path)?;
+            let local_val: toml::Value = toml::from_str(&local_raw)?;
+            merge_toml_values(&mut base_val, local_val);
+        }
+
+        let cfg: Self = base_val.try_into()?;
         Ok(cfg)
     }
 
@@ -44,12 +61,45 @@ impl FactoryConfig {
         Ok(path)
     }
 
-    pub fn state_dir(&self, repo_root: &Path) -> PathBuf {
-        if self.factory.state_dir.is_absolute() {
-            self.factory.state_dir.clone()
-        } else {
-            repo_root.join(&self.factory.state_dir)
+    pub fn save_to_path(&self, path: &Path) -> Result<PathBuf> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        let raw = toml::to_string_pretty(self)?;
+        std::fs::write(path, raw)?;
+        Ok(path.to_path_buf())
+    }
+
+    fn explicit_state_dir(&self, repo_root: &Path) -> Option<PathBuf> {
+        self.factory.state_dir.as_ref().map(|dir| {
+            if dir.is_absolute() {
+                dir.clone()
+            } else {
+                repo_root.join(dir)
+            }
+        })
+    }
+
+    /// Returns the durable directory for `factory.db` and `holdouts/` (either explicit
+    /// `factory.state_dir` or `<data_dir>/repos/<key>`).
+    pub fn state_dir(&self, repo_root: &Path) -> PathBuf {
+        if let Some(dir) = self.explicit_state_dir(repo_root) {
+            return dir;
+        }
+        resolve_repo_paths(repo_root)
+            .map(|p| p.data_dir)
+            .unwrap_or_else(|_| repo_root.join(".factory"))
+    }
+
+    /// Returns the disposable cache directory for `worktrees/`, `logs/`, and `watch.lock`
+    /// (either explicit `factory.state_dir` or `<cache_dir>/repos/<key>`).
+    pub fn cache_dir(&self, repo_root: &Path) -> PathBuf {
+        if let Some(dir) = self.explicit_state_dir(repo_root) {
+            return dir;
+        }
+        resolve_repo_paths(repo_root)
+            .map(|p| p.cache_dir)
+            .unwrap_or_else(|_| repo_root.join(".factory"))
     }
 
     pub fn db_path(&self, repo_root: &Path) -> PathBuf {
@@ -57,15 +107,15 @@ impl FactoryConfig {
     }
 
     pub fn watch_lock_path(&self, repo_root: &Path) -> PathBuf {
-        self.state_dir(repo_root).join("watch.lock")
+        self.cache_dir(repo_root).join("watch.lock")
     }
 
     pub fn worktrees_dir(&self, repo_root: &Path) -> PathBuf {
-        self.state_dir(repo_root).join("worktrees")
+        self.cache_dir(repo_root).join("worktrees")
     }
 
     pub fn logs_dir(&self, repo_root: &Path) -> PathBuf {
-        self.state_dir(repo_root).join("logs")
+        self.cache_dir(repo_root).join("logs")
     }
 
     pub fn holdout_dir(&self, repo_root: &Path) -> PathBuf {
@@ -130,7 +180,8 @@ impl FactoryConfig {
     pub fn sample_toml() -> &'static str {
         r#"[factory]
 base_branch = "main"
-state_dir = ".factory"
+# Omit state_dir to keep worktrees/logs in your OS cache dir and DB/holdouts in your OS data dir.
+# state_dir = ".factory"
 concurrency = 2
 default_max_attempts = 3
 default_timeout_secs = 600
@@ -168,8 +219,6 @@ kind = "gemini"
 # args = ["-c", "cat {prompt_file} && your-agent-script"]
 
 [verification]
-# holdout_dir = ".factory/holdouts"
-
 # Repo checks run inside the task worktree after the worker finishes.
 # [[verification.checks]]
 # name = "test"
@@ -184,14 +233,45 @@ kind = "gemini"
 
 [integration]
 mode = "local_merge" # "local_merge" or "branch_only"
-branch_prefix = "factory/"
+branch_prefix = "feat/"
 rebase = true
 reverify_after_rebase = true
 cleanup_worktree = true
 
 [policy]
 require_approval = true
+
+[retention]
+max_log_age_days = 14
+max_failed_worktree_age_days = 7
 "#
+    }
+
+    /// Sample configuration for Private (zero-footprint) mode, defaulting to
+    /// `branch_only` integration and clean branch prefixes for upstream PRs.
+    pub fn sample_private_toml() -> String {
+        Self::sample_toml().replace(
+            "mode = \"local_merge\" # \"local_merge\" or \"branch_only\"",
+            "mode = \"branch_only\" # \"branch_only\" or \"local_merge\"",
+        )
+    }
+}
+
+fn merge_toml_values(base: &mut toml::Value, overlay: toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(base_map), toml::Value::Table(overlay_map)) => {
+            for (k, v) in overlay_map {
+                match base_map.get_mut(&k) {
+                    Some(existing) => merge_toml_values(existing, v),
+                    None => {
+                        base_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, new_val) => {
+            *slot = new_val;
+        }
     }
 }
 
@@ -199,8 +279,8 @@ require_approval = true
 pub struct CoreSettings {
     #[serde(default = "default_base_branch")]
     pub base_branch: String,
-    #[serde(default = "default_state_dir")]
-    pub state_dir: PathBuf,
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
     #[serde(default = "default_max_attempts")]
@@ -215,7 +295,7 @@ impl Default for CoreSettings {
     fn default() -> Self {
         Self {
             base_branch: default_base_branch(),
-            state_dir: default_state_dir(),
+            state_dir: Some(PathBuf::from(".factory")),
             concurrency: default_concurrency(),
             default_max_attempts: default_max_attempts(),
             default_timeout_secs: default_timeout_secs(),
@@ -367,12 +447,35 @@ impl Default for PolicySettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionSettings {
+    /// Remove terminal/orphaned task logs older than this many days (`0` disables auto-pruning).
+    #[serde(default = "default_max_log_age_days")]
+    pub max_log_age_days: u64,
+    /// Remove failed task worktrees older than this many days (`0` disables auto-pruning).
+    #[serde(default = "default_max_failed_worktree_age_days")]
+    pub max_failed_worktree_age_days: u64,
+}
+
+impl Default for RetentionSettings {
+    fn default() -> Self {
+        Self {
+            max_log_age_days: default_max_log_age_days(),
+            max_failed_worktree_age_days: default_max_failed_worktree_age_days(),
+        }
+    }
+}
+
 fn default_base_branch() -> String {
     "main".to_string()
 }
 
-fn default_state_dir() -> PathBuf {
-    PathBuf::from(".factory")
+fn default_max_log_age_days() -> u64 {
+    14
+}
+
+fn default_max_failed_worktree_age_days() -> u64 {
+    7
 }
 
 fn default_concurrency() -> usize {

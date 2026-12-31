@@ -58,10 +58,10 @@ impl Integrator for GitIntegrator {
     ) -> Result<IntegrationOutcome> {
         let _guard = self.merge_lock.lock().await;
 
-        // Ensure all changes in worktree are committed
+        // Ensure all changes in worktree are committed with a clean Conventional Commit message
         git::commit_all_if_dirty(
             &handle.workdir,
-            &format!("factory({}): {}", task.id, task.title),
+            &git::format_conventional_commit(&task.title),
         )
         .await?;
 
@@ -133,7 +133,7 @@ impl Integrator for GitIntegrator {
                             "merge",
                             "--no-edit",
                             "-m",
-                            &format!("Merge {} ({})", handle.branch, task.title),
+                            &git::format_conventional_commit(&task.title),
                             &handle.branch,
                         ],
                     )

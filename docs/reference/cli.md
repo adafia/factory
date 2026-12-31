@@ -15,10 +15,11 @@ Binary name: `factory` (built from `crates/factory-cli`).
 ## Commands
 
 ### `factory init`
-Initializes `factory.toml` and `.factory/` (`factory.db`, `worktrees/`, `logs/`, `holdouts/`) in a Git repository. Auto-detects the current Git branch for `factory.base_branch`.
+Initializes `factory` for a Git repository. Defaults to **Private (zero-footprint) mode**, storing durable config/DB/holdouts under your OS data dir (`$XDG_DATA_HOME/factory` or native equivalent) and disposable worktrees/logs under your OS cache dir (`$XDG_CACHE_HOME/factory` or native equivalent) with **0 files added to the repository**. Auto-detects the current Git branch for `factory.base_branch`.
 
 | Option | Description |
 |---|---|
+| `--shared` | Write `factory.toml` into the repository root for team-shared configuration (still supports a private `factory.local.toml` overlay). |
 | `--force` | Overwrite an existing `factory.toml`. |
 
 ---
@@ -125,13 +126,15 @@ Marks a task `cancelled` and cleans up its git worktree (preserving the git bran
 ---
 
 ### `factory clean`
-Safely removes orphaned or terminal (`done`/`cancelled`) worktrees under `.factory/worktrees/` and runs `git worktree prune`. Preserves worktrees and logs for all active (`queued`, `preparing`, `running`, `verifying`, `awaiting_approval`, `integrating`) and `failed` tasks.
+Safely removes orphaned or terminal (`done`/`cancelled`) worktrees and runs `git worktree prune`. Preserves worktrees and logs for all active (`queued`, `preparing`, `running`, `verifying`, `awaiting_approval`, `integrating`) and `failed` tasks. With `--global`, inspects and cleans all tracked repositories from any directory without requiring a Git repository.
 
 | Option | Description |
 |---|---|
 | `--dry-run` | Report what would be removed without modifying disk. |
-| `--all-logs` | Also remove log directories under `.factory/logs/` for `done`, `cancelled`, or unknown tasks. |
-| `--json` | Emit full `CleanReport` as pretty-printed JSON. |
+| `--all-logs` | Also remove log directories for `done`, `cancelled`, or unknown tasks. |
+| `--global` | Inspect disk usage and clean across all repositories tracked in your global data/cache directories. |
+| `--prune-missing` | With `--global`, remove data and cache directories belonging to repositories that no longer exist on disk. |
+| `--json` | Emit full `CleanReport` (or `GlobalCleanReport` with `--global`) as pretty-printed JSON. |
 
 ---
 

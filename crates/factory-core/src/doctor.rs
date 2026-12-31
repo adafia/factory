@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DEFAULT_CONFIG_FILENAME, FactoryConfig};
+use crate::config::FactoryConfig;
 use crate::git;
+use crate::paths::{StorageMode, resolve_repo_paths};
 use crate::store::SqliteStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,8 +213,11 @@ async fn check_git_repository(repo_root: &Path) -> (bool, DoctorCheck) {
 
 fn check_configuration(repo_root: &Path) -> (Option<FactoryConfig>, DoctorCheck) {
     let name = "configuration";
-    let cfg_path = repo_root.join(DEFAULT_CONFIG_FILENAME);
-    match FactoryConfig::load_from_repo(repo_root) {
+    let paths = match resolve_repo_paths(repo_root) {
+        Ok(p) => p,
+        Err(e) => return (None, DoctorCheck::fail(name, e.to_string())),
+    };
+    match FactoryConfig::load_for_paths(&paths) {
         Ok(cfg) => {
             if cfg.factory.base_branch.trim().is_empty() {
                 return (
@@ -233,9 +237,16 @@ fn check_configuration(repo_root: &Path) -> (Option<FactoryConfig>, DoctorCheck)
                     DoctorCheck::fail(name, "`factory.default_max_attempts` must be at least 1"),
                 );
             }
+            let overlay_note =
+                if paths.mode == StorageMode::Shared && paths.local_override_path.exists() {
+                    format!(" + overlay {}", paths.local_override_path.display())
+                } else {
+                    String::new()
+                };
             let details = format!(
-                "loaded {} (base_branch=`{}`, default_worker=`{}`)",
-                cfg_path.display(),
+                "loaded {} [{} mode]{overlay_note} (base_branch=`{}`, default_worker=`{}`)",
+                paths.config_path.display(),
+                paths.mode.as_str(),
                 cfg.factory.base_branch,
                 cfg.worker.default
             );

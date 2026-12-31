@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::ContextSettings;
 use crate::model::WorkItem;
@@ -9,11 +9,22 @@ use crate::model::WorkItem;
 /// Holdout checks and holdout directories are intentionally NEVER included here.
 pub struct ContextAssembler {
     settings: ContextSettings,
+    private_steering_path: Option<PathBuf>,
 }
 
 impl ContextAssembler {
     pub fn new(settings: ContextSettings) -> Self {
-        Self { settings }
+        Self {
+            settings,
+            private_steering_path: None,
+        }
+    }
+
+    /// Configures an optional private steering file (e.g., `<data_dir>/repos/<key>/steering.md`)
+    /// merged alongside repository steering files without adding files to the target repo.
+    pub fn with_private_steering(mut self, path: PathBuf) -> Self {
+        self.private_steering_path = Some(path);
+        self
     }
 
     pub fn build_prompt(&self, worktree: &Path, task: &WorkItem, attempt_num: u32) -> String {
@@ -39,6 +50,16 @@ impl ContextAssembler {
                 if !trimmed.is_empty() {
                     steering_sections.push((rel.clone(), trimmed.to_string()));
                 }
+            }
+        }
+
+        if let Some(private_path) = &self.private_steering_path
+            && private_path.is_file()
+            && let Ok(content) = std::fs::read_to_string(private_path)
+        {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                steering_sections.push(("personal steering".to_string(), trimmed.to_string()));
             }
         }
 

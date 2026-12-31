@@ -94,3 +94,80 @@ pub async fn commits_ahead(worktree: &Path, base_branch: &str) -> Result<usize> 
     .await?;
     Ok(out.stdout.trim().parse::<usize>().unwrap_or(0))
 }
+
+const CONVENTIONAL_TYPES: &[&str] = &[
+    "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert",
+];
+
+/// Formats a task title as a clean Conventional Commit subject line without custom tool prefixes.
+///
+/// If `title` already begins with a standard Conventional Commit prefix (e.g. `fix(auth): ...`,
+/// `feat!: ...`, `docs: ...`), it is preserved as-is. Otherwise it is formatted as `feat: <summary>`.
+pub fn format_conventional_commit(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "chore: update workspace".to_string();
+    }
+    if has_conventional_prefix(trimmed) {
+        return trimmed.to_string();
+    }
+
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return "chore: update workspace".to_string();
+    };
+    let rest = chars.as_str();
+    let second_is_upper = rest.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+
+    if first.is_ascii_uppercase() && !second_is_upper {
+        format!("feat: {}{}", first.to_ascii_lowercase(), rest)
+    } else {
+        format!("feat: {trimmed}")
+    }
+}
+
+fn has_conventional_prefix(subject: &str) -> bool {
+    let Some((prefix, _rest)) = subject.split_once(": ") else {
+        return false;
+    };
+    let prefix = prefix.strip_suffix('!').unwrap_or(prefix);
+    let kind = match prefix.split_once('(') {
+        Some((k, scope_with_close)) => {
+            if !scope_with_close.ends_with(')') || scope_with_close.len() <= 1 {
+                return false;
+            }
+            k
+        }
+        None => prefix,
+    };
+    CONVENTIONAL_TYPES.contains(&kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_conventional_commit_subjects_naturally() {
+        assert_eq!(
+            format_conventional_commit("Add health endpoint"),
+            "feat: add health endpoint"
+        );
+        assert_eq!(
+            format_conventional_commit("API client retry logic"),
+            "feat: API client retry logic"
+        );
+        assert_eq!(
+            format_conventional_commit("fix(auth): handle expired tokens"),
+            "fix(auth): handle expired tokens"
+        );
+        assert_eq!(
+            format_conventional_commit("refactor!: drop legacy parser"),
+            "refactor!: drop legacy parser"
+        );
+        assert_eq!(
+            format_conventional_commit("docs: update README"),
+            "docs: update README"
+        );
+    }
+}

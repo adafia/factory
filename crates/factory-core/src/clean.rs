@@ -1,12 +1,17 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
+use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::FactoryConfig;
 use crate::error::Result;
 use crate::git;
 use crate::model::TaskStatus;
+use crate::paths::{
+    REPO_METADATA_FILENAME, RepoMetadata, global_cache_dir, global_data_dir, resolve_repo_paths,
+};
 use crate::store::SqliteStore;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +127,262 @@ pub async fn clean_workspace(
 
     report.skipped_active = skipped_set.into_iter().collect();
     Ok(report)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalCleanOptions {
+    pub dry_run: bool,
+    pub all_logs: bool,
+    pub prune_missing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoDiskUsage {
+    pub repo_key: String,
+    pub repo_root: Option<PathBuf>,
+    pub missing: bool,
+    pub data_bytes: u64,
+    pub worktrees_bytes: u64,
+    pub logs_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub removed_worktrees: Vec<PathBuf>,
+    pub removed_logs: Vec<PathBuf>,
+    pub pruned_repo: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalCleanReport {
+    pub dry_run: bool,
+    pub data_root: PathBuf,
+    pub cache_root: PathBuf,
+    pub repos: Vec<RepoDiskUsage>,
+    pub total_data_bytes: u64,
+    pub total_cache_bytes: u64,
+    pub total_reclaimed_bytes: u64,
+}
+
+/// Opportunistically prunes expired terminal logs and old failed worktrees according to
+/// `[retention]` settings. Never touches active (`queued`, `running`, `awaiting_approval`, etc.) tasks.
+pub async fn prune_expired_artifacts(
+    repo_root: &Path,
+    config: &FactoryConfig,
+    store: &SqliteStore,
+) -> Result<CleanReport> {
+    let mut report = CleanReport::default();
+    let tasks = store.list_tasks()?;
+    let tasks_by_id: HashMap<&str, (TaskStatus, chrono::DateTime<Utc>)> = tasks
+        .iter()
+        .map(|t| (t.id.as_str(), (t.status, t.updated_at)))
+        .collect();
+
+    // 1. Prune expired failed worktrees
+    if config.retention.max_failed_worktree_age_days > 0 {
+        let cutoff =
+            Utc::now() - ChronoDuration::days(config.retention.max_failed_worktree_age_days as i64);
+        let worktrees_dir = config.worktrees_dir(repo_root);
+        let mut removed_any = false;
+        if worktrees_dir.exists() {
+            for path in sorted_dir_entries(&worktrees_dir)? {
+                let entry_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if let Some((TaskStatus::Failed, updated_at)) = tasks_by_id.get(entry_name.as_str())
+                    && *updated_at < cutoff
+                {
+                    remove_worktree_entry(repo_root, &path).await?;
+                    report.removed_worktrees.push(path);
+                    removed_any = true;
+                }
+            }
+        }
+        if removed_any {
+            let _ = git::run_git(repo_root, &["worktree", "prune"]).await;
+        }
+    }
+
+    // 2. Prune expired terminal/orphaned logs
+    if config.retention.max_log_age_days > 0 {
+        let max_age = Duration::from_secs(config.retention.max_log_age_days * 86_400);
+        let logs_dir = config.logs_dir(repo_root);
+        if logs_dir.exists() {
+            for path in sorted_dir_entries(&logs_dir)? {
+                let entry_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let status = tasks_by_id.get(entry_name.as_str()).map(|(s, _)| *s);
+                if is_cleanable_status(status) && is_path_older_than(&path, max_age) {
+                    remove_path_entry(&path)?;
+                    report.removed_logs.push(path);
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Inspects and cleans all repositories tracked under the global XDG/OS data and cache roots.
+pub async fn clean_global(opts: GlobalCleanOptions) -> Result<GlobalCleanReport> {
+    let data_root = global_data_dir()?;
+    let cache_root = global_cache_dir()?;
+    clean_global_in(&data_root, &cache_root, opts).await
+}
+
+pub async fn clean_global_in(
+    data_root: &Path,
+    cache_root: &Path,
+    opts: GlobalCleanOptions,
+) -> Result<GlobalCleanReport> {
+    let data_repos_dir = data_root.join("repos");
+    let cache_repos_dir = cache_root.join("repos");
+
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for parent in [&data_repos_dir, &cache_repos_dir] {
+        if parent.exists() {
+            for entry in sorted_dir_entries(parent)? {
+                if let Some(name) = entry.file_name().map(|n| n.to_string_lossy().to_string()) {
+                    keys.insert(name);
+                }
+            }
+        }
+    }
+
+    let mut report = GlobalCleanReport {
+        dry_run: opts.dry_run,
+        data_root: data_root.to_path_buf(),
+        cache_root: cache_root.to_path_buf(),
+        repos: Vec::new(),
+        total_data_bytes: 0,
+        total_cache_bytes: 0,
+        total_reclaimed_bytes: 0,
+    };
+
+    for key in keys {
+        let r_data = data_repos_dir.join(&key);
+        let r_cache = cache_repos_dir.join(&key);
+        let data_bytes = dir_size_bytes(&r_data);
+        let worktrees_bytes = dir_size_bytes(&r_cache.join("worktrees"));
+        let logs_bytes = dir_size_bytes(&r_cache.join("logs"));
+        let cache_bytes = dir_size_bytes(&r_cache);
+
+        report.total_data_bytes += data_bytes;
+        report.total_cache_bytes += cache_bytes;
+
+        let meta_path = r_data.join(REPO_METADATA_FILENAME);
+        let repo_root = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<RepoMetadata>(&raw).ok())
+            .map(|m| m.canonical_root);
+
+        let missing = repo_root.as_ref().is_none_or(|p| !p.exists());
+        let mut usage = RepoDiskUsage {
+            repo_key: key,
+            repo_root: repo_root.clone(),
+            missing,
+            data_bytes,
+            worktrees_bytes,
+            logs_bytes,
+            reclaimed_bytes: 0,
+            removed_worktrees: Vec::new(),
+            removed_logs: Vec::new(),
+            pruned_repo: false,
+        };
+
+        if missing {
+            if opts.prune_missing {
+                usage.reclaimed_bytes = data_bytes + cache_bytes;
+                usage.pruned_repo = true;
+                if !opts.dry_run {
+                    if r_cache.exists() {
+                        remove_path_entry(&r_cache)?;
+                    }
+                    if r_data.exists() {
+                        remove_path_entry(&r_data)?;
+                    }
+                }
+            }
+        } else if let Some(root) = repo_root
+            && let Ok(paths) = resolve_repo_paths(&root)
+            && let Ok(cfg) = FactoryConfig::load_for_paths(&paths)
+        {
+            let db_path = cfg.db_path(&root);
+            if db_path.exists()
+                && let Ok(store) = SqliteStore::open(&db_path)
+            {
+                let before_wt = worktrees_bytes;
+                let before_logs = logs_bytes;
+                let ws_report = clean_workspace(
+                    &root,
+                    &cfg,
+                    &store,
+                    CleanOptions {
+                        dry_run: opts.dry_run,
+                        all_logs: opts.all_logs,
+                    },
+                )
+                .await?;
+
+                let reclaimed = if opts.dry_run {
+                    let wt_bytes: u64 = ws_report
+                        .removed_worktrees
+                        .iter()
+                        .map(|p| dir_size_bytes(p))
+                        .sum();
+                    let log_bytes: u64 = ws_report
+                        .removed_logs
+                        .iter()
+                        .map(|p| dir_size_bytes(p))
+                        .sum();
+                    wt_bytes + log_bytes
+                } else {
+                    let after_wt = dir_size_bytes(&r_cache.join("worktrees"));
+                    let after_logs = dir_size_bytes(&r_cache.join("logs"));
+                    before_wt.saturating_sub(after_wt) + before_logs.saturating_sub(after_logs)
+                };
+                usage.reclaimed_bytes = reclaimed;
+                usage.removed_worktrees = ws_report.removed_worktrees;
+                usage.removed_logs = ws_report.removed_logs;
+            }
+        }
+
+        report.total_reclaimed_bytes += usage.reclaimed_bytes;
+        report.repos.push(usage);
+    }
+
+    Ok(report)
+}
+
+fn is_path_older_than(path: &Path, max_age: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age >= max_age)
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
 }
 
 fn sorted_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {

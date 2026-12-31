@@ -164,7 +164,7 @@ impl Sandbox for GitWorktreeSandbox {
     }
 }
 
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(s) = path.to_str() {

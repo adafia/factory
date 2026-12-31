@@ -2,14 +2,18 @@
 
 ## `factory.toml` Schema
 
-`factory.toml` lives at the root of the target Git repository. Every section and field has defaults.
+Resolution order:
+1. **Shared mode**: `<repo>/factory.toml` (with optional personal overlay at `<data_dir>/repos/<repo-key>/factory.local.toml`).
+2. **Private mode (default on `factory init`)**: `<data_dir>/repos/<repo-key>/factory.toml` (zero files added to the repository).
+
+Every section and field has defaults.
 
 ### `[factory]`
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `base_branch` | string | `"main"` | Default target branch for sandboxes and integration. |
-| `state_dir` | path | `".factory"` | Directory for SQLite DB, worktrees, logs, and default holdouts. Relative paths resolve from repo root. |
+| `state_dir` | path? | *unset (XDG data/cache split)* | Optional legacy override placing DB, worktrees, logs, and holdouts inside a single directory (e.g. `".factory"`). When omitted, durable data lives in the OS data dir and disposable worktrees/logs live in the OS cache dir. |
 | `concurrency` | integer | `2` | Default max parallel workers in `run` / `watch`. |
 | `default_max_attempts` | integer | `3` | Default attempt budget per task. |
 | `default_timeout_secs` | integer | `600` | Default per-attempt worker timeout in seconds. |
@@ -75,6 +79,13 @@ Built-in fallback profiles exist for `"agy"`, `"claude"`, `"codex"`, and `"gemin
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `require_approval` | bool | `true` | When `true`, verified tasks pause at `awaiting_approval` until `factory approve` or `factory reject`. |
+
+### `[retention]`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `max_log_age_days` | integer | `14` | Opportunistically prune terminal/orphaned task logs older than this many days (`0` disables). |
+| `max_failed_worktree_age_days` | integer | `7` | Opportunistically prune failed task worktrees older than this many days (`0` disables). |
 
 ---
 

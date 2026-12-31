@@ -6,8 +6,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use factory_core::{
-    CleanOptions, CleanReport, FactoryEngine, FactoryEvent, UpdateOptions, UpdateReport,
-    UpdateStatus, WorkSpec, cleanup_stale_old_binary, discover_repo_root, run_doctor, run_update,
+    CleanOptions, CleanReport, FactoryEngine, FactoryEvent, GlobalCleanOptions, GlobalCleanReport,
+    StorageMode, UpdateOptions, UpdateReport, UpdateStatus, WorkSpec, clean_global,
+    cleanup_stale_old_binary, discover_repo_root, run_doctor, run_update,
 };
 
 #[derive(Debug, Parser)]
@@ -27,8 +28,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Initialize factory.toml and .factory/ in a git repository
+    /// Initialize factory for a git repository (private zero-footprint mode by default)
     Init {
+        /// Write `factory.toml` into the repository root for team-shared configuration
+        #[arg(long)]
+        shared: bool,
+
         /// Overwrite existing factory.toml
         #[arg(long)]
         force: bool,
@@ -161,6 +166,14 @@ enum Commands {
         #[arg(long)]
         all_logs: bool,
 
+        /// Inspect and clean all repositories tracked in your global data/cache directories
+        #[arg(long)]
+        global: bool,
+
+        /// With --global, remove data and cache directories for deleted/missing repositories
+        #[arg(long)]
+        prune_missing: bool,
+
         /// Output cleanup report as JSON
         #[arg(long)]
         json: bool,
@@ -231,6 +244,28 @@ async fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    if let Commands::Clean {
+        dry_run,
+        all_logs,
+        global: true,
+        prune_missing,
+        json,
+    } = cli.command
+    {
+        let report = clean_global(GlobalCleanOptions {
+            dry_run,
+            all_logs,
+            prune_missing,
+        })
+        .await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print_global_clean_report(&report);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let start_dir = match cli.repo {
         Some(p) => p,
         None => std::env::current_dir()?,
@@ -270,10 +305,23 @@ async fn run() -> Result<ExitCode> {
         .with_context(|| format!("failed to locate git repo from {}", start_dir.display()))?;
 
     match cli.command {
-        Commands::Init { force } => {
-            let cfg_path = FactoryEngine::init_repo(&repo_root, force).await?;
-            println!("Initialized software factory at {}", cfg_path.display());
-            println!("Tip: add `.factory/` to your .gitignore.");
+        Commands::Init { shared, force } => {
+            let mode = if shared {
+                StorageMode::Shared
+            } else {
+                StorageMode::Private
+            };
+            let paths = FactoryEngine::init_repo_with_mode(&repo_root, mode, force).await?;
+            println!(
+                "Initialized software factory [{} mode] at {}",
+                paths.mode.as_str(),
+                paths.config_path.display()
+            );
+            println!("  Data dir:  {}", paths.data_dir.display());
+            println!("  Cache dir: {}", paths.cache_dir.display());
+            if mode == StorageMode::Private {
+                println!("  Repo files modified: 0 (zero-footprint private mode)");
+            }
         }
 
         Commands::Add {
@@ -591,6 +639,8 @@ async fn run() -> Result<ExitCode> {
         Commands::Clean {
             dry_run,
             all_logs,
+            global: false,
+            prune_missing: _,
             json,
         } => {
             let engine = FactoryEngine::open(repo_root)?;
@@ -602,7 +652,9 @@ async fn run() -> Result<ExitCode> {
             }
         }
 
-        Commands::Doctor { .. } | Commands::Update { .. } => {
+        Commands::Clean { global: true, .. }
+        | Commands::Doctor { .. }
+        | Commands::Update { .. } => {
             unreachable!("handled before repo discovery")
         }
     }
@@ -716,5 +768,79 @@ fn print_clean_report(report: &CleanReport) {
             report.removed_logs.len(),
             report.skipped_active.len(),
         );
+    }
+}
+
+fn print_global_clean_report(report: &GlobalCleanReport) {
+    let header = if report.dry_run {
+        "Factory Global Clean (dry run)"
+    } else {
+        "Factory Global Clean"
+    };
+    println!("{header}:");
+    println!("  Data root:  {}", report.data_root.display());
+    println!("  Cache root: {}", report.cache_root.display());
+
+    if report.repos.is_empty() {
+        println!("\n  No tracked repositories found.");
+        return;
+    }
+
+    println!();
+    for repo in &report.repos {
+        let status = if repo.pruned_repo {
+            if report.dry_run {
+                " [missing - would prune]"
+            } else {
+                " [missing - pruned]"
+            }
+        } else if repo.missing {
+            " [missing - pass --prune-missing to remove]"
+        } else {
+            ""
+        };
+        let path_display = repo
+            .repo_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unknown>".to_string());
+        println!(
+            "  {} ({}){status}\n    data={}, worktrees={}, logs={}, reclaimed={}",
+            repo.repo_key,
+            path_display,
+            format_bytes(repo.data_bytes),
+            format_bytes(repo.worktrees_bytes),
+            format_bytes(repo.logs_bytes),
+            format_bytes(repo.reclaimed_bytes),
+        );
+    }
+
+    let action = if report.dry_run {
+        "would be reclaimed"
+    } else {
+        "reclaimed"
+    };
+    println!(
+        "\nTotal: {} repo(s), data={}, cache={}, {} {action}.",
+        report.repos.len(),
+        format_bytes(report.total_data_bytes),
+        format_bytes(report.total_cache_bytes),
+        format_bytes(report.total_reclaimed_bytes),
+    );
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }

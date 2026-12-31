@@ -45,22 +45,36 @@ Each execution of a worker creates an `AttemptRecord` with status `running`, fin
 
 ---
 
-## On-Disk Layout (`.factory/`)
+## On-Disk Layout (XDG Data vs. Cache Split)
 
-`.factory/` is gitignored and holds all local runtime state:
+By default (`factory init`), `factory` adds **zero files** to the target Git repository and separates tiny durable data from heavy disposable caches:
+
+| Platform | Durable Data (`<data_dir>`) | Disposable Cache (`<cache_dir>`) |
+|---|---|---|
+| **macOS** | `$XDG_DATA_HOME/factory` or `~/Library/Application Support/factory` | `$XDG_CACHE_HOME/factory` or `~/Library/Caches/factory` |
+| **Linux** | `$XDG_DATA_HOME/factory` (`~/.local/share/factory`) | `$XDG_CACHE_HOME/factory` (`~/.cache/factory`) |
+| **Windows** | `%LOCALAPPDATA%\factory\data` | `%LOCALAPPDATA%\factory\cache` |
+
+Override either root explicitly with `FACTORY_DATA_DIR` / `FACTORY_CACHE_DIR`.
 
 ```text
-.factory/
+<data_dir>/repos/<repo-key>/
+├── repo.json                   # Tracks canonical repo path for `factory clean --global`
+├── factory.toml                # Private config (or factory.local.toml overlay in Shared mode)
 ├── factory.db                  # SQLite database (WAL mode, foreign keys ON)
-├── watch.lock                  # Exclusive PID lockfile while `factory watch` is active
+├── specs/                      # Private specs
 ├── holdouts/                   # Hidden holdout verification scripts/fixtures
-├── worktrees/
-│   └── <task-id>/              # Isolated git worktree on branch factory/<task-id>
-└── logs/
-    └── <task-id>/
-        ├── attempt-1.prompt.md # Exact assembled prompt sent to worker
-        └── attempt-1.log       # Invoked command + full worker stdout & stderr
+└── steering.md                 # Optional personal notes merged with repo AGENTS.md
+
+<cache_dir>/repos/<repo-key>/
+├── watch.lock                  # Exclusive PID lockfile while `factory watch` is active
+├── worktrees/<task-id>/        # Isolated git worktree (deleted on merge/cancel)
+└── logs/<task-id>/
+    ├── attempt-1.prompt.md     # Exact assembled prompt sent to worker
+    └── attempt-1.log           # Invoked command + full worker stdout & stderr
 ```
+
+*(Repositories that explicitly set `factory.state_dir = ".factory"` in a shared `factory.toml` continue storing all of the above inside `<repo>/.factory/`.)*
 
 ---
 
