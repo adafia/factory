@@ -41,11 +41,15 @@ factory update
 # Or build from a local clone
 cargo build --release
 
-# Initialize inside any git repo and verify your environment
+# Initialize inside any git repo (zero-footprint private mode by default; auto-detects worker & stack)
 factory init
-factory doctor
 
-# Add a task from a spec file (or inline flags)
+# Turn a rough user story into structured tasks, acceptance criteria, and hidden holdout tests
+factory intake stories/user-auth.md
+# or inline:
+factory intake "As a user, I want to reset my password via email link"
+
+# Or add a task directly from a spec file / inline flags
 factory add --title "Add health endpoint" --prompt "Add GET /health returning 200 OK"
 
 # Run one task or drain the queue in parallel (streams live progress to stderr)

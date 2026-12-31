@@ -393,11 +393,34 @@ pub struct VerificationSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HoldoutOverlay {
+    /// Relative path inside `$FACTORY_HOLDOUT_DIR` (e.g. `add-auth/auth.holdout.test.ts`).
+    pub source: String,
+    /// Relative destination path inside the task worktree (e.g. `tests/__holdout__/auth.test.ts`).
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckSpec {
     pub name: String,
     pub command: String,
     #[serde(default = "default_check_timeout_secs")]
     pub timeout_secs: u64,
+    /// Optional holdout files temporarily overlaid into the worktree during Tier 2 verification
+    /// and guaranteed to be removed immediately after the check finishes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_files: Vec<HoldoutOverlay>,
+}
+
+impl CheckSpec {
+    pub fn new(name: impl Into<String>, command: impl Into<String>, timeout_secs: u64) -> Self {
+        Self {
+            name: name.into(),
+            command: command.into(),
+            timeout_secs,
+            overlay_files: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

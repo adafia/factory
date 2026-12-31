@@ -60,11 +60,9 @@ fn write_healthy_config(repo: &Path) -> FactoryConfig {
             timeout_secs: Some(30),
         },
     );
-    cfg.verification.checks.push(CheckSpec {
-        name: "smoke".to_string(),
-        command: check_cmd.to_string(),
-        timeout_secs: 10,
-    });
+    cfg.verification
+        .checks
+        .push(CheckSpec::new("smoke", check_cmd, 10));
     cfg.save_to_repo(repo).unwrap();
     let _ = SqliteStore::open(&cfg.db_path(repo)).unwrap();
     cfg

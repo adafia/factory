@@ -1,3 +1,4 @@
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -7,8 +8,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use factory_core::{
     CleanOptions, CleanReport, FactoryEngine, FactoryEvent, GlobalCleanOptions, GlobalCleanReport,
-    InitOptions, StorageMode, UpdateOptions, UpdateReport, UpdateStatus, WorkSpec, clean_global,
-    cleanup_stale_old_binary, discover_repo_root, run_doctor, run_update,
+    InitOptions, IntakePlan, QaAnswer, StorageMode, UpdateOptions, UpdateReport, UpdateStatus,
+    WorkSpec, analyze_story, clean_global, cleanup_stale_old_binary, commit_intake_plan,
+    discover_repo_root, run_doctor, run_update, synthesize_plan,
 };
 
 #[derive(Debug, Parser)]
@@ -49,6 +51,32 @@ enum Commands {
         /// Overwrite existing factory.toml
         #[arg(long)]
         force: bool,
+    },
+
+    /// Turn a raw user story (file, inline prompt, or `-` for stdin) into specs + holdout tests
+    Intake {
+        /// Path to a user story file, inline story text, or `-` to read from stdin
+        story: String,
+
+        /// Skip interactive Q&A and confirmation (accept defaults and enqueue automatically)
+        #[arg(short = 'y', long)]
+        yes: bool,
+
+        /// Immediately run the enqueued task(s) after intake sign-off
+        #[arg(long)]
+        run: bool,
+
+        /// Override worker profile for intake and generated tasks
+        #[arg(long)]
+        worker: Option<String>,
+
+        /// Skip the human approval gate on generated tasks
+        #[arg(long)]
+        auto_approve: bool,
+
+        /// Suppress live lifecycle progress lines when combined with --run
+        #[arg(short = 'q', long)]
+        quiet: bool,
     },
 
     /// Enqueue a work item from a spec file or inline flags
@@ -405,6 +433,136 @@ async fn run() -> Result<ExitCode> {
                         check.status.label(),
                         check.name,
                         check.details
+                    );
+                }
+            }
+        }
+
+        Commands::Intake {
+            story,
+            yes,
+            run: run_after,
+            worker,
+            auto_approve,
+            quiet,
+        } => {
+            let story_text = load_story_input(&story)?;
+            let engine = attach_progress_listener(FactoryEngine::open(repo_root)?, quiet);
+
+            eprintln!("Analyzing user story against repository...");
+            let triage = analyze_story(&engine, &story_text, worker.as_deref()).await?;
+            if !triage.summary.trim().is_empty() {
+                println!("Story summary: {}", triage.summary.trim());
+            }
+
+            let mut answers: Vec<QaAnswer> = Vec::new();
+            if !triage.questions.is_empty() {
+                if yes {
+                    for q in &triage.questions {
+                        if let Some(default) = &q.default_answer {
+                            answers.push(QaAnswer {
+                                question: q.question.clone(),
+                                answer: default.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    println!(
+                        "\nClarifying questions ({} — press Enter to accept default):",
+                        triage.questions.len()
+                    );
+                    for (idx, q) in triage.questions.iter().enumerate() {
+                        println!("\n{}. {}", idx + 1, q.question);
+                        if let Some(reason) = &q.reason
+                            && !reason.trim().is_empty()
+                        {
+                            println!("   Why: {}", reason.trim());
+                        }
+                        let prompt_label = match &q.default_answer {
+                            Some(def) => format!("   Answer [{def}]: "),
+                            None => "   Answer: ".to_string(),
+                        };
+                        let raw = prompt_line(&prompt_label)?;
+                        let chosen = if raw.trim().is_empty() {
+                            q.default_answer.clone().unwrap_or_default()
+                        } else {
+                            raw.trim().to_string()
+                        };
+                        if !chosen.is_empty() {
+                            answers.push(QaAnswer {
+                                question: q.question.clone(),
+                                answer: chosen,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut revision_feedback: Option<String> = None;
+            let mut should_run_now = run_after;
+            let plan = loop {
+                eprintln!("\nSynthesizing tasks, acceptance criteria, and holdout tests...");
+                let draft = synthesize_plan(
+                    &engine,
+                    &story_text,
+                    &answers,
+                    revision_feedback.as_deref(),
+                    worker.as_deref(),
+                )
+                .await?;
+
+                print_intake_plan(&draft);
+
+                if yes {
+                    break draft;
+                }
+
+                let choice = prompt_line(
+                    "\nAction: [a]pprove & queue, [r]un now, [f]eedback to revise, [c]ancel: ",
+                )?;
+                match choice.trim().to_ascii_lowercase().as_str() {
+                    "" | "a" | "approve" => break draft,
+                    "r" | "run" => {
+                        should_run_now = true;
+                        break draft;
+                    }
+                    "f" | "feedback" => {
+                        let fb = prompt_line("Revision feedback: ")?;
+                        revision_feedback = Some(fb);
+                    }
+                    "c" | "cancel" => {
+                        println!("Intake cancelled; nothing was queued.");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    other => {
+                        println!("Unrecognized choice `{other}`; please choose a, r, f, or c.");
+                    }
+                }
+            };
+
+            let committed = commit_intake_plan(&engine, &plan, worker.as_deref(), auto_approve)?;
+            println!("\nQueued {} task(s):", committed.items.len());
+            for item in &committed.items {
+                println!("  - `{}`: {}", item.id, item.title);
+            }
+            if !committed.holdout_files.is_empty() {
+                println!(
+                    "Generated {} hidden holdout file(s):",
+                    committed.holdout_files.len()
+                );
+                for hf in &committed.holdout_files {
+                    println!("  - {}", hf.display());
+                }
+            }
+
+            if should_run_now {
+                println!("\nRunning queued tasks...");
+                let conc = engine.config().factory.concurrency;
+                let results = engine.drain_queue(conc).await?;
+                for item in results {
+                    println!(
+                        "  {:<28} {:<18} attempts={}/{}",
+                        item.id, item.status, item.current_attempt, item.max_attempts
                     );
                 }
             }
@@ -913,6 +1071,75 @@ fn print_global_clean_report(report: &GlobalCleanReport) {
         format_bytes(report.total_cache_bytes),
         format_bytes(report.total_reclaimed_bytes),
     );
+}
+
+fn load_story_input(raw: &str) -> Result<String> {
+    if raw == "-" {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        if buf.trim().is_empty() {
+            bail!("received empty user story from stdin");
+        }
+        return Ok(buf);
+    }
+    let as_path = PathBuf::from(raw);
+    if as_path.is_file() {
+        let content = std::fs::read_to_string(&as_path)
+            .with_context(|| format!("failed to read story file {}", as_path.display()))?;
+        if content.trim().is_empty() {
+            bail!("story file {} is empty", as_path.display());
+        }
+        return Ok(content);
+    }
+    if raw.trim().is_empty() {
+        bail!("user story must not be empty");
+    }
+    Ok(raw.to_string())
+}
+
+fn prompt_line(label: &str) -> Result<String> {
+    print!("{label}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line)
+}
+
+fn print_intake_plan(plan: &IntakePlan) {
+    println!("\n=== Proposed Factory Plan ===");
+    if !plan.summary.trim().is_empty() {
+        println!("Summary: {}\n", plan.summary.trim());
+    }
+    for (idx, task) in plan.tasks.iter().enumerate() {
+        println!("{}. `{}` — {}", idx + 1, task.id, task.title);
+        if !task.depends_on.is_empty() {
+            println!("   Depends on: {}", task.depends_on.join(", "));
+        }
+        if !task.acceptance_criteria.is_empty() {
+            println!("   Acceptance criteria:");
+            for c in &task.acceptance_criteria {
+                println!("     - {c}");
+            }
+        }
+        if !task.holdout_files.is_empty() {
+            println!("   Hidden holdout files:");
+            for hf in &task.holdout_files {
+                match &hf.mount_to {
+                    Some(target) => println!(
+                        "     - {} (mounted to `{target}` during verification)",
+                        hf.filename
+                    ),
+                    None => println!("     - {}", hf.filename),
+                }
+            }
+        }
+        if !task.holdout_checks.is_empty() {
+            println!("   Holdout checks:");
+            for hc in &task.holdout_checks {
+                println!("     - `{}`: `{}`", hc.name, hc.command);
+            }
+        }
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {

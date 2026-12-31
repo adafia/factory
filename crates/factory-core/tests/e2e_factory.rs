@@ -129,6 +129,7 @@ if ($env:FACTORY_ATTEMPT -eq '1') {
             "test -f hello.txt".to_string()
         },
         timeout_secs: 30,
+        overlay_files: vec![],
     });
 
     // Holdout check stored outside repo tree (in .factory/holdouts)
@@ -149,6 +150,7 @@ if ($content -ne 'hello factory') {
             name: "greeting-acceptance".to_string(),
             command: r#"powershell -NoProfile -NonInteractive -File "%FACTORY_HOLDOUT_DIR%\verify_greeting.ps1""#.to_string(),
             timeout_secs: 30,
+            overlay_files: vec![],
         });
     } else {
         std::fs::write(
@@ -165,6 +167,7 @@ fi
             name: "greeting-acceptance".to_string(),
             command: "sh \"$FACTORY_HOLDOUT_DIR/verify_greeting.sh\"".to_string(),
             timeout_secs: 30,
+            overlay_files: vec![],
         });
     }
 
@@ -244,6 +247,7 @@ if ($prompt.Contains('Use uppercase')) {
             "test -s version.txt".to_string()
         },
         timeout_secs: 30,
+        overlay_files: vec![],
     });
 
     cfg.save_to_repo(repo.path()).unwrap();
@@ -840,6 +844,7 @@ if ($env:FACTORY_ATTEMPT -eq '1') {
             "test \"$(cat artifact.txt)\" = \"good\"".to_string()
         },
         timeout_secs: 30,
+        overlay_files: vec![],
     });
     cfg.save_to_repo(repo.path()).unwrap();
 

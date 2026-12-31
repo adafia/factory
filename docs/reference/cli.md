@@ -36,6 +36,20 @@ Runs preflight diagnostics on the repository and local environment (`git_reposit
 
 ---
 
+### `factory intake <STORY>`
+Turns a raw user story (plain prose, Markdown file, pasted ticket, or `-` for stdin) into structured tasks with acceptance criteria and hidden holdout tests using your configured worker. Inspects the repository stack, asks concise clarifying questions if anything is ambiguous, lets you approve or revise the plan, writes generated holdout files outside the repository, and enqueues the resulting task DAG.
+
+| Argument / Option | Description |
+|---|---|
+| `<STORY>` | Path to a user story file, inline story text, or `-` to read from stdin. |
+| `-y`, `--yes` | Skip interactive Q&A and confirmation (accept suggested defaults and enqueue automatically). |
+| `--run` | Immediately run the enqueued task(s) after intake sign-off. |
+| `--worker <PROFILE>` | Override worker profile for intake and generated tasks. |
+| `--auto-approve` | Skip the human approval gate on generated tasks. |
+| `-q`, `--quiet` | Suppress live lifecycle progress lines when combined with `--run`. |
+
+---
+
 ### `factory add [SPEC]`
 Enqueues a new work item into SQLite. Accepts a Markdown (`---` YAML frontmatter or `# Title`), `.yaml`/`.yml`, or `.toml` spec file, inline flags, or both (inline flags override/extend fields from `[SPEC]`). Validates task ID format (`[a-z0-9][a-z0-9_-]*`, 1..=64 chars) and `depends_on` DAG invariants before inserting.
 

@@ -165,6 +165,7 @@ fn detect_node_stack(repo_root: &Path) -> Option<DetectedStack> {
                     name: check_name.to_string(),
                     command,
                     timeout_secs: 300,
+                    overlay_files: vec![],
                 });
                 added_names.insert(check_name);
             }
@@ -187,6 +188,7 @@ fn detect_rust_stack(repo_root: &Path) -> Option<DetectedStack> {
             name: "cargo-test".to_string(),
             command: "cargo test".to_string(),
             timeout_secs: 300,
+            overlay_files: vec![],
         }],
     })
 }
@@ -201,6 +203,7 @@ fn detect_go_stack(repo_root: &Path) -> Option<DetectedStack> {
             name: "go-test".to_string(),
             command: "go test ./...".to_string(),
             timeout_secs: 300,
+            overlay_files: vec![],
         }],
     })
 }
@@ -230,6 +233,7 @@ fn detect_python_stack(repo_root: &Path) -> Option<DetectedStack> {
             name: "pytest".to_string(),
             command,
             timeout_secs: 300,
+            overlay_files: vec![],
         });
     }
 
@@ -255,6 +259,7 @@ fn detect_task_runner_fallback(repo_root: &Path) -> Option<DetectedStack> {
                 name: "test".to_string(),
                 command: "just test".to_string(),
                 timeout_secs: 300,
+                overlay_files: vec![],
             }],
         });
     }
@@ -270,6 +275,7 @@ fn detect_task_runner_fallback(repo_root: &Path) -> Option<DetectedStack> {
                 name: "test".to_string(),
                 command: "make test".to_string(),
                 timeout_secs: 300,
+                overlay_files: vec![],
             }],
         });
     }

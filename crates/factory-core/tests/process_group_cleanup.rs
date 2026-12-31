@@ -122,6 +122,7 @@ async fn verifier_timeout_terminates_grandchild_process_group() {
         name: "hanging-check".to_string(),
         command: "sleep 60 & echo $! > check_grandchild.pid; wait".to_string(),
         timeout_secs: 1,
+        overlay_files: vec![],
     });
 
     let verifier = ShellVerifier::new(dir.path(), &cfg);
@@ -157,6 +158,7 @@ async fn verifier_timeout_escalates_to_sigkill_for_sigterm_ignoring_grandchild()
         command: "trap '' TERM; (trap '' TERM; exec sleep 60) & echo $! > stubborn.pid; wait"
             .to_string(),
         timeout_secs: 1,
+        overlay_files: vec![],
     });
 
     let verifier = ShellVerifier::new(dir.path(), &cfg);

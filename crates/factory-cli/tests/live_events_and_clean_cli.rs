@@ -83,11 +83,9 @@ echo "ok:$FACTORY_TASK_ID" > "$FACTORY_TASK_ID.txt"
             timeout_secs: Some(30),
         },
     );
-    cfg.verification.checks.push(CheckSpec {
-        name: "smoke".to_string(),
-        command: check_cmd.to_string(),
-        timeout_secs: 10,
-    });
+    cfg.verification
+        .checks
+        .push(CheckSpec::new("smoke", check_cmd, 10));
     cfg.save_to_repo(dir.path()).unwrap();
     let _ = SqliteStore::open(&cfg.db_path(dir.path())).unwrap();
     (dir, cfg)

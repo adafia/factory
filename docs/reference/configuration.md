@@ -63,6 +63,7 @@ Built-in fallback profiles exist for `"agy"`, `"claude"`, `"codex"`, and `"gemin
 | `name` | string | *required* | Human-readable check name shown in reports and logs. |
 | `command` | string | *required* | Shell command executed via `sh -c` (Unix) or `cmd /C` (Windows). |
 | `timeout_secs` | integer | `300` | Timeout in seconds for this check. |
+| `overlay_files` | list[{source, target}] | `[]` | For Tier 2 holdout checks: relative holdout files temporarily copied from `$FACTORY_HOLDOUT_DIR/<source>` to `<worktree>/<target>` while the check runs and automatically removed afterward (enables native Vitest/Jest/pytest/Cargo holdout tests without exposing them to the worker). |
 
 ### `[integration]`
 

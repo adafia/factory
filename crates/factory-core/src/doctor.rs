@@ -510,11 +510,9 @@ mod tests {
                 timeout_secs: Some(30),
             },
         );
-        cfg.verification.checks.push(CheckSpec {
-            name: "true".to_string(),
-            command: check_cmd.to_string(),
-            timeout_secs: 10,
-        });
+        cfg.verification
+            .checks
+            .push(CheckSpec::new("true", check_cmd, 10));
         cfg
     }
 
