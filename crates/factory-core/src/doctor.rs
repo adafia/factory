@@ -392,7 +392,7 @@ fn check_verification_checks(cfg: Option<&FactoryConfig>) -> DoctorCheck {
     }
 }
 
-fn resolve_executable(bin: &str, repo_root: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_executable(bin: &str, repo_root: &Path) -> Option<PathBuf> {
     let bin = bin.trim();
     if bin.is_empty() {
         return None;

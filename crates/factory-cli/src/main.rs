@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use factory_core::{
     CleanOptions, CleanReport, FactoryEngine, FactoryEvent, GlobalCleanOptions, GlobalCleanReport,
-    StorageMode, UpdateOptions, UpdateReport, UpdateStatus, WorkSpec, clean_global,
+    InitOptions, StorageMode, UpdateOptions, UpdateReport, UpdateStatus, WorkSpec, clean_global,
     cleanup_stale_old_binary, discover_repo_root, run_doctor, run_update,
 };
 
@@ -33,6 +33,18 @@ enum Commands {
         /// Write `factory.toml` into the repository root for team-shared configuration
         #[arg(long)]
         shared: bool,
+
+        /// Re-detect project stack and append newly discovered verification checks
+        #[arg(long)]
+        refresh: bool,
+
+        /// Explicitly select the default worker profile (e.g. agy, claude, codex, gemini)
+        #[arg(long)]
+        worker: Option<String>,
+
+        /// Skip running `factory doctor` automatically after initialization
+        #[arg(long)]
+        no_doctor: bool,
 
         /// Overwrite existing factory.toml
         #[arg(long)]
@@ -305,22 +317,96 @@ async fn run() -> Result<ExitCode> {
         .with_context(|| format!("failed to locate git repo from {}", start_dir.display()))?;
 
     match cli.command {
-        Commands::Init { shared, force } => {
+        Commands::Init {
+            shared,
+            refresh,
+            worker,
+            no_doctor,
+            force,
+        } => {
             let mode = if shared {
                 StorageMode::Shared
             } else {
                 StorageMode::Private
             };
-            let paths = FactoryEngine::init_repo_with_mode(&repo_root, mode, force).await?;
-            println!(
-                "Initialized software factory [{} mode] at {}",
-                paths.mode.as_str(),
-                paths.config_path.display()
-            );
-            println!("  Data dir:  {}", paths.data_dir.display());
-            println!("  Cache dir: {}", paths.cache_dir.display());
-            if mode == StorageMode::Private {
-                println!("  Repo files modified: 0 (zero-footprint private mode)");
+            let summary = FactoryEngine::init_repo_smart(
+                &repo_root,
+                InitOptions {
+                    mode,
+                    force,
+                    refresh,
+                    worker,
+                },
+            )
+            .await?;
+
+            if summary.refreshed {
+                println!(
+                    "Refreshed software factory [{} mode] at {}",
+                    summary.paths.mode.as_str(),
+                    summary.paths.config_path.display()
+                );
+            } else {
+                println!(
+                    "Initialized software factory [{} mode] at {}",
+                    summary.paths.mode.as_str(),
+                    summary.paths.config_path.display()
+                );
+                println!("  Data dir:  {}", summary.paths.data_dir.display());
+                println!("  Cache dir: {}", summary.paths.cache_dir.display());
+                if summary.paths.mode == StorageMode::Private {
+                    println!("  Repo files modified: 0 (zero-footprint private mode)");
+                }
+            }
+
+            if summary.detected_workers.is_empty() {
+                println!(
+                    "  Worker:    {} (no supported coding CLI found on PATH yet)",
+                    summary.selected_worker
+                );
+            } else {
+                println!(
+                    "  Worker:    {} (detected on PATH: {})",
+                    summary.selected_worker,
+                    summary.detected_workers.join(", ")
+                );
+            }
+
+            if summary.detected_stacks.is_empty() {
+                println!("  Stack:     none detected (greenfield or custom stack)");
+            } else {
+                println!("  Stack:     {}", summary.detected_stacks.join(", "));
+            }
+
+            if summary.added_checks.is_empty() {
+                if summary.refreshed {
+                    println!("  Checks:    no new verification checks to add");
+                }
+            } else {
+                println!("  Checks added ({}):", summary.added_checks.len());
+                for c in &summary.added_checks {
+                    println!("    - {}: `{}`", c.name, c.command);
+                }
+            }
+
+            if !summary.has_commits {
+                println!(
+                    "\nNote: this repository has no commits yet. Create an initial commit before running tasks:\n  git commit --allow-empty -m \"chore: initial commit\""
+                );
+            }
+
+            if !no_doctor {
+                println!();
+                let report = run_doctor(&repo_root).await;
+                println!("Preflight check (factory doctor):");
+                for check in &report.checks {
+                    println!(
+                        "  [{:<4}] {:<20} {}",
+                        check.status.label(),
+                        check.name,
+                        check.details
+                    );
+                }
             }
         }
 

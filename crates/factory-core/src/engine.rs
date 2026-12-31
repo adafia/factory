@@ -8,8 +8,12 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 
 use crate::clean::{CleanOptions, CleanReport};
-use crate::config::{FactoryConfig, IntegrationMode};
+use crate::config::{
+    CheckSpec, ContextSettings, CoreSettings, FactoryConfig, IntegrationMode, IntegrationSettings,
+    PolicySettings, RetentionSettings, VerificationSettings, WorkerSettings,
+};
 use crate::context::ContextAssembler;
+use crate::detect::{default_worker_profiles, detect_installed_workers, detect_project_stacks};
 use crate::error::{FactoryError, Result};
 use crate::git;
 use crate::integrator::{GitIntegrator, Integrator};
@@ -20,6 +24,39 @@ use crate::spec::{WorkSpec, validate_task_id};
 use crate::store::SqliteStore;
 use crate::verifier::{ShellVerifier, Verifier};
 use crate::worker::{CliWorker, Worker, WorkerRequest};
+
+/// Options for smart `factory init`.
+#[derive(Debug, Clone)]
+pub struct InitOptions {
+    pub mode: StorageMode,
+    pub force: bool,
+    pub refresh: bool,
+    pub worker: Option<String>,
+}
+
+impl Default for InitOptions {
+    fn default() -> Self {
+        Self {
+            mode: StorageMode::Private,
+            force: false,
+            refresh: false,
+            worker: None,
+        }
+    }
+}
+
+/// Summary returned by `FactoryEngine::init_repo_smart`.
+#[derive(Debug, Clone)]
+pub struct InitSummary {
+    pub paths: RepoPaths,
+    pub base_branch: String,
+    pub has_commits: bool,
+    pub selected_worker: String,
+    pub detected_workers: Vec<String>,
+    pub detected_stacks: Vec<String>,
+    pub added_checks: Vec<CheckSpec>,
+    pub refreshed: bool,
+}
 
 /// Callback invoked synchronously whenever `FactoryEngine` records a lifecycle event.
 pub type EventListener = Arc<dyn Fn(&FactoryEvent) + Send + Sync>;
@@ -144,57 +181,175 @@ impl FactoryEngine {
 
     /// Initializes `factory` for a git repository in Private (zero-footprint) mode by default.
     pub async fn init_repo(repo_root: &Path, force: bool) -> Result<PathBuf> {
-        let paths = Self::init_repo_with_mode(repo_root, StorageMode::Private, force).await?;
-        Ok(paths.config_path)
+        let summary = Self::init_repo_smart(
+            repo_root,
+            InitOptions {
+                mode: StorageMode::Private,
+                force,
+                refresh: false,
+                worker: None,
+            },
+        )
+        .await?;
+        Ok(summary.paths.config_path)
     }
 
-    /// Initializes `factory` in either `StorageMode::Private` (0 files added to repo; durable data
-    /// in OS data dir and disposable worktrees/logs in OS cache dir) or `StorageMode::Shared`
-    /// (`factory.toml` written at the repo root).
+    /// Initializes `factory` in either `StorageMode::Private` or `StorageMode::Shared`
+    /// with automatic worker and stack/verification-check detection.
     pub async fn init_repo_with_mode(
         repo_root: &Path,
         mode: StorageMode,
         force: bool,
     ) -> Result<RepoPaths> {
-        let paths = repo_paths_for_mode(repo_root, mode)?;
-        if paths.config_path.exists() && !force {
-            return Err(FactoryError::Config(format!(
-                "{} already exists (pass --force to overwrite)",
-                paths.config_path.display()
-            )));
-        }
+        let summary = Self::init_repo_smart(
+            repo_root,
+            InitOptions {
+                mode,
+                force,
+                refresh: false,
+                worker: None,
+            },
+        )
+        .await?;
+        Ok(summary.paths)
+    }
 
-        if let Some(parent) = paths.config_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    /// Smart zero-config initialization: detects installed coding CLIs, project stack and
+    /// verification checks, git branch/commit readiness, and supports `--refresh` to merge
+    /// newly discovered checks (e.g. after greenfield bootstrap).
+    pub async fn init_repo_smart(repo_root: &Path, opts: InitOptions) -> Result<InitSummary> {
+        let paths = if opts.refresh {
+            resolve_repo_paths(repo_root)?
+        } else {
+            repo_paths_for_mode(repo_root, opts.mode)?
+        };
 
+        let has_commits = git::run_git(repo_root, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .is_ok();
         let detected_branch = git::current_branch(repo_root)
             .await
             .ok()
             .filter(|b| !b.is_empty() && b != "HEAD")
             .unwrap_or_else(|| "main".to_string());
 
-        let template = match mode {
-            StorageMode::Private => FactoryConfig::sample_private_toml(),
-            StorageMode::Shared => FactoryConfig::sample_toml().to_string(),
+        let detected_workers_list = detect_installed_workers();
+        let detected_workers: Vec<String> = detected_workers_list
+            .iter()
+            .map(|w| w.name.clone())
+            .collect();
+
+        let stacks = detect_project_stacks(repo_root);
+        let detected_stacks: Vec<String> = stacks.iter().map(|s| s.name.clone()).collect();
+        let detected_checks: Vec<CheckSpec> = stacks.into_iter().flat_map(|s| s.checks).collect();
+
+        if opts.refresh {
+            if !paths.config_path.exists() {
+                return Err(FactoryError::Config(format!(
+                    "cannot refresh: {} does not exist (run `factory init` first)",
+                    paths.config_path.display()
+                )));
+            }
+            let mut cfg = FactoryConfig::load_for_paths(&paths)?;
+            let existing_names: HashSet<String> = cfg
+                .verification
+                .checks
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+
+            let mut added_checks = Vec::new();
+            for check in detected_checks {
+                if !existing_names.contains(&check.name) {
+                    cfg.verification.checks.push(check.clone());
+                    added_checks.push(check);
+                }
+            }
+
+            if let Some(worker_override) = opts.worker {
+                cfg.worker.default = worker_override;
+            }
+
+            cfg.save_to_path(&paths.config_path)?;
+            paths.touch_metadata()?;
+
+            return Ok(InitSummary {
+                paths,
+                base_branch: cfg.factory.base_branch,
+                has_commits,
+                selected_worker: cfg.worker.default,
+                detected_workers,
+                detected_stacks,
+                added_checks,
+                refreshed: true,
+            });
+        }
+
+        if paths.config_path.exists() && !opts.force {
+            return Err(FactoryError::Config(format!(
+                "{} already exists (pass --force to overwrite or --refresh to update checks)",
+                paths.config_path.display()
+            )));
+        }
+
+        let selected_worker = opts
+            .worker
+            .or_else(|| detected_workers.first().cloned())
+            .unwrap_or_else(|| "agy".to_string());
+
+        let integration_mode = match paths.mode {
+            StorageMode::Private => IntegrationMode::BranchOnly,
+            StorageMode::Shared => IntegrationMode::LocalMerge,
         };
-        let rendered = template.replace(
-            "base_branch = \"main\"",
-            &format!("base_branch = \"{detected_branch}\""),
-        );
-        std::fs::write(&paths.config_path, rendered)?;
+
+        let cfg = FactoryConfig {
+            factory: CoreSettings {
+                base_branch: detected_branch.clone(),
+                state_dir: None,
+                ..CoreSettings::default()
+            },
+            context: ContextSettings::default(),
+            worker: WorkerSettings {
+                default: selected_worker.clone(),
+                profiles: default_worker_profiles(),
+            },
+            verification: VerificationSettings {
+                holdout_dir: None,
+                checks: detected_checks.clone(),
+                holdout_checks: vec![],
+            },
+            integration: IntegrationSettings {
+                mode: integration_mode,
+                branch_prefix: "feat/".to_string(),
+                rebase: true,
+                reverify_after_rebase: true,
+                cleanup_worktree: true,
+            },
+            policy: PolicySettings::default(),
+            retention: RetentionSettings::default(),
+        };
+
+        cfg.save_to_path(&paths.config_path)?;
         paths.touch_metadata()?;
 
-        let cfg = FactoryConfig::load_for_paths(&paths)?;
         std::fs::create_dir_all(cfg.worktrees_dir(repo_root))?;
         std::fs::create_dir_all(cfg.logs_dir(repo_root))?;
         std::fs::create_dir_all(cfg.holdout_dir(repo_root))?;
-        if mode == StorageMode::Private {
+        if paths.mode == StorageMode::Private {
             std::fs::create_dir_all(paths.default_specs_dir())?;
         }
         let _ = SqliteStore::open(&cfg.db_path(repo_root))?;
 
-        Ok(paths)
+        Ok(InitSummary {
+            paths,
+            base_branch: detected_branch,
+            has_commits,
+            selected_worker,
+            detected_workers,
+            detected_stacks,
+            added_checks: detected_checks,
+            refreshed: false,
+        })
     }
 
     pub fn enqueue(&self, spec: WorkSpec) -> Result<WorkItem> {

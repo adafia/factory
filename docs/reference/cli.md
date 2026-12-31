@@ -15,11 +15,14 @@ Binary name: `factory` (built from `crates/factory-cli`).
 ## Commands
 
 ### `factory init`
-Initializes `factory` for a Git repository. Defaults to **Private (zero-footprint) mode**, storing durable config/DB/holdouts under your OS data dir (`$XDG_DATA_HOME/factory` or native equivalent) and disposable worktrees/logs under your OS cache dir (`$XDG_CACHE_HOME/factory` or native equivalent) with **0 files added to the repository**. Auto-detects the current Git branch for `factory.base_branch`.
+Initializes `factory` for a Git repository with automatic detection of installed coding CLIs (`agy`, `claude`, `codex`, `gemini`) and project verification checks (Node/pnpm/yarn/bun/npm, Rust/Cargo, Go, Python/uv/pytest, Make/Just), then runs `factory doctor`. Defaults to **Private (zero-footprint) mode** with **0 files added to the repository**.
 
 | Option | Description |
 |---|---|
 | `--shared` | Write `factory.toml` into the repository root for team-shared configuration (still supports a private `factory.local.toml` overlay). |
+| `--refresh` | Re-detect project stack and append any newly discovered verification checks to an existing config without overwriting customizations. |
+| `--worker <NAME>` | Explicitly select the default worker profile (overrides auto-detection). |
+| `--no-doctor` | Skip running `factory doctor` automatically after initialization. |
 | `--force` | Overwrite an existing `factory.toml`. |
 
 ---

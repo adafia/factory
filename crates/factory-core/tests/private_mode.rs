@@ -3,8 +3,8 @@ use std::path::Path;
 use std::process::Command;
 
 use factory_core::{
-    FactoryConfig, FactoryEngine, GlobalCleanOptions, IntegrationMode, StorageMode, TaskStatus,
-    WorkSpec, WorkerKind, WorkerProfile, clean_global_in, resolve_repo_paths,
+    FactoryConfig, FactoryEngine, GlobalCleanOptions, InitOptions, IntegrationMode, StorageMode,
+    TaskStatus, WorkSpec, WorkerKind, WorkerProfile, clean_global_in, resolve_repo_paths,
 };
 use tempfile::TempDir;
 use tokio::sync::Mutex;
@@ -246,6 +246,84 @@ async fn shared_mode_supports_local_toml_overlay_and_global_clean_prunes_missing
     assert!(!doomed_paths.data_dir.exists());
     assert!(!doomed_paths.cache_dir.exists());
     assert!(shared_paths.data_dir.exists());
+
+    clear_env_dirs();
+}
+
+#[tokio::test]
+async fn smart_init_and_refresh_detect_stack_checks_without_overwriting_custom_worker() {
+    let _guard = ENV_LOCK.lock().await;
+    let xdg = TempDir::new().unwrap();
+    let data_root = xdg.path().join("data");
+    let cache_root = xdg.path().join("cache");
+    set_env_dirs(&data_root, &cache_root);
+
+    // 1. Start on an empty greenfield repo
+    let repo = init_clean_repo();
+    let init = FactoryEngine::init_repo_smart(
+        repo.path(),
+        InitOptions {
+            mode: StorageMode::Private,
+            force: false,
+            refresh: false,
+            worker: Some("codex".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(init.has_commits);
+    assert_eq!(init.selected_worker, "codex");
+    assert!(init.detected_stacks.is_empty());
+    assert!(init.added_checks.is_empty());
+
+    // 2. Simulate greenfield bootstrap landing package.json + pnpm-lock.yaml
+    std::fs::write(
+        repo.path().join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join("package.json"),
+        r#"{"scripts": {"typecheck": "tsc --noEmit", "test": "vitest run"}}"#,
+    )
+    .unwrap();
+
+    // 3. Refresh appends newly detected checks while preserving `worker.default = "codex"`
+    let refreshed = FactoryEngine::init_repo_smart(
+        repo.path(),
+        InitOptions {
+            mode: StorageMode::Private,
+            force: false,
+            refresh: true,
+            worker: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(refreshed.refreshed);
+    assert_eq!(refreshed.selected_worker, "codex");
+    assert_eq!(refreshed.detected_stacks, vec!["node (pnpm)"]);
+    assert_eq!(refreshed.added_checks.len(), 2);
+
+    let cfg = FactoryConfig::load_from_repo(repo.path()).unwrap();
+    assert_eq!(cfg.worker.default, "codex");
+    assert_eq!(cfg.verification.checks.len(), 2);
+    assert_eq!(cfg.verification.checks[0].command, "pnpm run typecheck");
+    assert_eq!(cfg.verification.checks[1].command, "pnpm test");
+
+    // 4. Running --refresh again is idempotent (0 duplicate checks added)
+    let refreshed_again = FactoryEngine::init_repo_smart(
+        repo.path(),
+        InitOptions {
+            mode: StorageMode::Private,
+            force: false,
+            refresh: true,
+            worker: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(refreshed_again.added_checks.is_empty());
 
     clear_env_dirs();
 }
