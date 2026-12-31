@@ -77,26 +77,27 @@ factory clean --dry-run
 factory clean --global --dry-run
 ```
 
-## Spec Format (`spec.md`)
+## From User Story to Verified Code
 
-When authoring specs directly (instead of using `factory intake`), use standard `---` YAML frontmatter:
+Start from a plain Markdown user story—no YAML boilerplate required:
 
 ```markdown
----
-id: add-health-endpoint
-title: "feat: add /health endpoint"
-depends_on: []
-max_attempts: 3
-acceptance_criteria:
-  - GET /health returns 200 OK
-  - Covered by unit tests
-holdout_checks:
-  - name: acceptance-health
-    command: sh "$FACTORY_HOLDOUT_DIR/check_health.sh"
----
+# Password Reset
 
-Implement a lightweight `/health` endpoint returning JSON `{"status":"ok"}`.
+As a user, I want to request a password reset email so I can recover my account
+if I forget my password. Reset links should expire quickly and never reveal
+whether an email address is registered.
 ```
+
+Feed it to `factory intake`:
+
+```bash
+factory intake stories/password-reset.md --run
+```
+
+`factory` inspects your codebase, asks only genuinely ambiguous clarifying questions, synthesizes structured tasks with acceptance criteria and hidden native holdout tests (e.g. Vitest, pytest, Cargo, Go), runs the coding worker in an isolated worktree, verifies independently, and pauses at the human gate for `factory diff` + `factory approve`.
+
+> Want direct manual control over YAML/TOML spec files or custom holdout overlays? See [Intake, Specs & Holdouts](docs/how-to/write-specs-and-holdouts.md).
 
 ## Contributing & License
 
