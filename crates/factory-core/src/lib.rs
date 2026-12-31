@@ -35,7 +35,8 @@ pub use error::{FactoryError, Result};
 pub use intake::{
     ClarifyingQuestion, CommittedIntake, GeneratedHoldoutCheck, GeneratedHoldoutFile, IntakePlan,
     IntakeTaskDraft, QaAnswer, TriageResult, analyze_story, collect_repo_snapshot,
-    commit_intake_plan, extract_json_block, synthesize_plan,
+    commit_intake_plan, extract_json_block, extract_json_with_diagnostics,
+    repair_invalid_json_escapes, synthesize_plan,
 };
 pub use integrator::{GitIntegrator, IntegrationOutcome, Integrator};
 pub use model::{

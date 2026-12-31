@@ -361,3 +361,218 @@ fi
         std::env::remove_var("FACTORY_CACHE_DIR");
     }
 }
+
+#[tokio::test]
+async fn intake_synthesize_repairs_regex_escapes_hydrates_staged_holdouts_and_reports_log_path() {
+    let _guard = ENV_LOCK.lock().await;
+    let xdg = TempDir::new().unwrap();
+    let data_root = xdg.path().join("data");
+    let cache_root = xdg.path().join("cache");
+    // SAFETY: guarded by `ENV_LOCK`.
+    unsafe {
+        std::env::set_var("FACTORY_DATA_DIR", &data_root);
+        std::env::set_var("FACTORY_CACHE_DIR", &cache_root);
+    }
+
+    let repo = init_clean_repo();
+    let paths = FactoryEngine::init_repo_with_mode(repo.path(), StorageMode::Private, false)
+        .await
+        .unwrap();
+
+    // Intentionally contains illegal JSON escapes (`\(`, `\)`, `\.`) in inline `content` AND
+    // omits `content` on `staged-task` so it must be hydrated from `$FACTORY_INTAKE_STAGING_DIR`.
+    let raw_synthesize_json = r#"{
+  "summary": "Verify staged holdouts and inline regex escape repair",
+  "tasks": [
+    {
+      "id": "staged-task",
+      "title": "feat(auth): staged holdout test",
+      "description": "Task whose holdout file is written into staging dir.",
+      "acceptance_criteria": ["staged file hydrates verbatim"],
+      "depends_on": [],
+      "holdout_files": [
+        {
+          "filename": "staged.test.ts",
+          "mount_to": "tests/__holdout__/staged.test.ts"
+        }
+      ],
+      "holdout_checks": [
+        {
+          "name": "staged-check",
+          "command": "echo ok",
+          "timeout_secs": 30
+        }
+      ]
+    },
+    {
+      "id": "inline-task",
+      "title": "feat(demo): inline regex holdout test",
+      "description": "Task with unescaped regex backslashes in inline JSON content.",
+      "acceptance_criteria": ["inline regex escapes are repaired"],
+      "depends_on": ["staged-task"],
+      "holdout_files": [
+        {
+          "filename": "inline.test.ts",
+          "mount_to": "tests/__holdout__/inline.test.ts",
+          "content": "expect(screen.getByText(/Captured Errors \(0\)/)).toBeTruthy();\nexpect(screen.getByText(/grace@trellis\.internal/)).toBeTruthy();"
+        }
+      ],
+      "holdout_checks": [
+        {
+          "name": "inline-check",
+          "command": "echo ok",
+          "timeout_secs": 30
+        }
+      ]
+    }
+  ]
+}"#;
+
+    let scripts_dir = xdg.path().join("scripts");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    let payload_file = scripts_dir.join("synthesize_broken_escapes.json");
+    std::fs::write(&payload_file, raw_synthesize_json).unwrap();
+
+    let staged_content = "expect(screen.getByText(/Captured Errors \\(0\\)/)).toBeTruthy();\nexpect(screen.getByText(/grace@trellis\\.internal/)).toBeTruthy();\n";
+    let staged_src_file = scripts_dir.join("staged.test.ts");
+    std::fs::write(&staged_src_file, staged_content).unwrap();
+
+    let (staged_worker, broken_worker) = if cfg!(windows) {
+        let ps_staged = format!(
+            r##"
+$ErrorActionPreference = 'Stop'
+$destDir = Join-Path $env:FACTORY_INTAKE_STAGING_DIR 'staged-task'
+New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+Copy-Item -Path '{}' -Destination (Join-Path $destDir 'staged.test.ts')
+[Console]::Out.Write([IO.File]::ReadAllText('{}'))
+"##,
+            staged_src_file.display(),
+            payload_file.display()
+        );
+        let staged_profile = WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("powershell".to_string()),
+            args: vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                ps_staged,
+            ],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        };
+        let broken_profile = WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("powershell".to_string()),
+            args: vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "[Console]::Out.Write('{\"summary\": \"truncated\", \"tasks\": [')".to_string(),
+            ],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        };
+        (staged_profile, broken_profile)
+    } else {
+        let sh_staged = format!(
+            r##"
+set -e
+mkdir -p "$FACTORY_INTAKE_STAGING_DIR/staged-task"
+cp '{}' "$FACTORY_INTAKE_STAGING_DIR/staged-task/staged.test.ts"
+cat '{}'
+"##,
+            staged_src_file.display(),
+            payload_file.display()
+        );
+        let staged_profile = WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("sh".to_string()),
+            args: vec!["-c".to_string(), sh_staged],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        };
+        let broken_profile = WorkerProfile {
+            kind: WorkerKind::Shell,
+            command: Some("sh".to_string()),
+            args: vec![
+                "-c".to_string(),
+                r#"printf '{"summary": "truncated", "tasks": ['"#.to_string(),
+            ],
+            env: HashMap::new(),
+            timeout_secs: Some(30),
+        };
+        (staged_profile, broken_profile)
+    };
+
+    let mut cfg = FactoryConfig::load_for_paths(&paths).unwrap();
+    cfg.worker.default = "staged".to_string();
+    cfg.worker
+        .profiles
+        .insert("staged".to_string(), staged_worker);
+    cfg.worker
+        .profiles
+        .insert("broken".to_string(), broken_worker);
+    cfg.save_to_path(&paths.config_path).unwrap();
+
+    let engine = FactoryEngine::open(repo.path().to_path_buf()).unwrap();
+
+    // 1. Staged holdout hydration + inline regex escape repair both succeed
+    let plan = synthesize_plan(&engine, "add primitive #2", &[], None, Some("staged"))
+        .await
+        .expect("synthesis should hydrate staged holdout and repair inline regex escapes");
+    assert_eq!(plan.tasks.len(), 2);
+    assert_eq!(plan.tasks[0].holdout_files[0].content, staged_content);
+    assert!(
+        plan.tasks[1].holdout_files[0]
+            .content
+            .contains(r"/Captured Errors \(0\)/")
+    );
+    assert!(
+        plan.tasks[1].holdout_files[0]
+            .content
+            .contains(r"/grace@trellis\.internal/")
+    );
+
+    // Staging subdir should have been cleaned up automatically
+    let staging_parent = engine
+        .config()
+        .cache_dir(engine.repo_root())
+        .join("intake-staging");
+    let remaining_staging: Vec<_> = std::fs::read_dir(&staging_parent)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        remaining_staging.is_empty(),
+        "expected staging dir to be cleaned up, found: {remaining_staging:?}"
+    );
+
+    // 2. Unrecoverable JSON reports exact serde_json diagnostic AND full worker log path
+    let err = synthesize_plan(&engine, "add primitive #2", &[], None, Some("broken"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("EOF"),
+        "expected exact serde_json error in message, got: {err}"
+    );
+    assert!(
+        err.contains("Full worker log:"),
+        "expected saved log path in error message, got: {err}"
+    );
+    let log_line = err
+        .lines()
+        .find_map(|l| l.strip_prefix("Full worker log: "))
+        .expect("log line should be present");
+    assert!(
+        Path::new(log_line.trim()).is_file(),
+        "reported log file `{log_line}` should exist on disk"
+    );
+
+    // SAFETY: guarded by `ENV_LOCK`.
+    unsafe {
+        std::env::remove_var("FACTORY_DATA_DIR");
+        std::env::remove_var("FACTORY_CACHE_DIR");
+    }
+}

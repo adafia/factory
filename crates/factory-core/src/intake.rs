@@ -49,6 +49,7 @@ pub struct GeneratedHoldoutFile {
     /// during Tier 2 verification (e.g. `tests/__holdout__/feature.test.ts`).
     #[serde(default)]
     pub mount_to: Option<String>,
+    #[serde(default)]
     pub content: String,
 }
 
@@ -284,16 +285,21 @@ Return ONLY valid JSON matching this exact schema (no commentary outside JSON):
 "#
     );
 
-    let raw = run_intake_worker(engine, "triage", &prompt, worker_override).await?;
-    let json_str = extract_json_block(&raw).ok_or_else(|| {
+    let (raw, log_file) =
+        run_intake_worker(engine, "triage", &prompt, worker_override, None).await?;
+    let json_str = extract_json_with_diagnostics(&raw).map_err(|parse_err| {
         FactoryError::SpecParse(format!(
-            "intake triage worker did not return valid JSON; raw output:\n{}",
+            "intake triage worker did not return valid JSON ({parse_err}).\nFull worker log: {}\nOutput preview ({} bytes total):\n{}",
+            log_file.display(),
+            raw.len(),
             truncate_str(&raw, 1200)
         ))
     })?;
     let result: TriageResult = serde_json::from_str(&json_str).map_err(|e| {
         FactoryError::SpecParse(format!(
-            "failed to parse intake triage JSON: {e}\nExtracted JSON:\n{}",
+            "failed to deserialize intake triage JSON: {e}\nFull worker log: {}\nExtracted JSON preview ({} bytes total):\n{}",
+            log_file.display(),
+            json_str.len(),
             truncate_str(&json_str, 1200)
         ))
     })?;
@@ -342,6 +348,15 @@ pub async fn synthesize_plan(
         feedback_section.push_str("\n\n");
     }
 
+    let staging_dir = engine
+        .config()
+        .cache_dir(engine.repo_root())
+        .join("intake-staging")
+        .join(&Uuid::new_v4().to_string()[..8]);
+    std::fs::create_dir_all(&staging_dir)?;
+    let _staging_guard = StagingDirGuard(staging_dir.clone());
+    let staging_dir_display = staging_dir.display();
+
     let prompt = format!(
         r#"You are the Software Factory Spec & Holdout Test Architect.
 Read the repository context, raw user story, and Q&A below. Do NOT edit any files in the repository.
@@ -355,6 +370,7 @@ Rules:
 - Generate `holdout_files` containing real, self-contained behavioral tests that verify the acceptance criteria independently of the worker:
   - For native test runners (Vitest, Jest, pytest, etc.), set `mount_to` to a clean non-conflicting path inside the worktree (e.g. `tests/__holdout__/feature.holdout.test.ts`), and set `holdout_checks[].command` to run that test file. The verifier will temporarily mount the file during Tier 2 verification and delete it immediately afterward.
   - For standalone scripts, omit `mount_to` and reference `$FACTORY_HOLDOUT_DIR/<task-id>/<filename>` in `holdout_checks[].command`.
+  - PREFERRED for holdout file content (avoids JSON string-escaping bugs with regexes/backslashes): write each holdout file directly to `{staging_dir_display}/<task-id>/<filename>` (also exposed via `$FACTORY_INTAKE_STAGING_DIR`) and omit `"content"` in the JSON. If you do not have filesystem write tools, include `"content"` inline in the JSON and properly double-escape backslashes (`\\`, `\\(`, `\\.`, `\\d`).
 
 Return ONLY valid JSON matching this exact schema (no commentary outside JSON):
 {{
@@ -373,7 +389,7 @@ Return ONLY valid JSON matching this exact schema (no commentary outside JSON):
         {{
           "filename": "acceptance.test.ts",
           "mount_to": "tests/__holdout__/acceptance.test.ts",
-          "content": "full file content"
+          "content": "omit if written to $FACTORY_INTAKE_STAGING_DIR/<task-id>/<filename>"
         }}
       ],
       "holdout_checks": [
@@ -394,22 +410,64 @@ Return ONLY valid JSON matching this exact schema (no commentary outside JSON):
 {qa_section}{feedback_section}"#
     );
 
-    let raw = run_intake_worker(engine, "synthesize", &prompt, worker_override).await?;
-    let json_str = extract_json_block(&raw).ok_or_else(|| {
+    let (raw, log_file) = run_intake_worker(
+        engine,
+        "synthesize",
+        &prompt,
+        worker_override,
+        Some(&staging_dir),
+    )
+    .await?;
+    let json_str = extract_json_with_diagnostics(&raw).map_err(|parse_err| {
         FactoryError::SpecParse(format!(
-            "intake synthesis worker did not return valid JSON; raw output:\n{}",
+            "intake synthesis worker did not return valid JSON ({parse_err}).\nFull worker log: {}\nOutput preview ({} bytes total):\n{}",
+            log_file.display(),
+            raw.len(),
             truncate_str(&raw, 1200)
         ))
     })?;
-    let plan: IntakePlan = serde_json::from_str(&json_str).map_err(|e| {
+    let mut plan: IntakePlan = serde_json::from_str(&json_str).map_err(|e| {
         FactoryError::SpecParse(format!(
-            "failed to parse intake plan JSON: {e}\nExtracted JSON:\n{}",
+            "failed to deserialize intake plan JSON: {e}\nFull worker log: {}\nExtracted JSON preview ({} bytes total):\n{}",
+            log_file.display(),
+            json_str.len(),
             truncate_str(&json_str, 1200)
         ))
     })?;
 
+    hydrate_staged_holdout_files(&mut plan, &staging_dir)?;
     validate_intake_plan(&plan, &existing_tasks)?;
     Ok(plan)
+}
+
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn hydrate_staged_holdout_files(plan: &mut IntakePlan, staging_dir: &Path) -> Result<()> {
+    for task in &mut plan.tasks {
+        validate_task_id(&task.id)?;
+        for hf in &mut task.holdout_files {
+            validate_relative_overlay_path(&hf.filename, "holdout filename")
+                .map_err(FactoryError::SpecParse)?;
+            let staged_path = staging_dir.join(&task.id).join(&hf.filename);
+            if staged_path.is_file() {
+                hf.content = std::fs::read_to_string(&staged_path)?;
+            } else if hf.content.is_empty() {
+                return Err(FactoryError::SpecParse(format!(
+                    "holdout file `{}` for task `{}` has empty `content` and was not staged at `{}`",
+                    hf.filename,
+                    task.id,
+                    staged_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates task IDs, overlay paths, dependencies, and DAG acyclicity for a synthesized plan.
@@ -641,17 +699,25 @@ async fn run_intake_worker(
     stage: &str,
     prompt: &str,
     worker_override: Option<&str>,
-) -> Result<String> {
+    staging_dir: Option<&Path>,
+) -> Result<(String, PathBuf)> {
     let (worker_name, mut profile) = engine.config().resolve_worker_profile(worker_override)?;
     profile
         .env
         .insert("FACTORY_INTAKE_STAGE".to_string(), stage.to_string());
+    if let Some(dir) = staging_dir {
+        profile.env.insert(
+            "FACTORY_INTAKE_STAGING_DIR".to_string(),
+            dir.display().to_string(),
+        );
+    }
     let worker = CliWorker::new(worker_name, profile);
 
     let run_id = &Uuid::new_v4().to_string()[..8];
     let intake_logs = engine.config().logs_dir(engine.repo_root()).join("_intake");
     let prompt_file = intake_logs.join(format!("{stage}-{run_id}.prompt.md"));
     let log_file = intake_logs.join(format!("{stage}-{run_id}.log"));
+    let log_file_path = log_file.clone();
 
     let now = chrono::Utc::now();
     let dummy_task = WorkItem {
@@ -688,49 +754,148 @@ async fn run_intake_worker(
     let outcome = worker.execute(&req).await?;
     if !outcome.success {
         return Err(FactoryError::Worker(format!(
-            "intake `{stage}` worker exited with {:?}: {}",
+            "intake `{stage}` worker exited with {:?}: {}\nFull worker log: {}",
             outcome.exit_code,
-            outcome.stderr.trim()
+            outcome.stderr.trim(),
+            log_file_path.display()
         )));
     }
-    Ok(outcome.stdout)
+    Ok((outcome.stdout, log_file_path))
 }
 
-/// Extracts a JSON object from raw LLM/worker stdout (handles raw JSON, ```json fenced blocks,
-/// or JSON surrounded by brief commentary).
-pub fn extract_json_block(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
-        return Some(trimmed.to_string());
+/// Repairs illegal backslash escape sequences inside JSON string literals (such as unescaped
+/// regex literals `\(`, `\)`, `\.`, `\d`, `\s` or Windows paths like `C:\users\dev`) while
+/// leaving all valid RFC 8259 escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`)
+/// completely untouched.
+pub fn repair_invalid_json_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+
+    while let Some(ch) = chars.next() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_string = false;
+                out.push(ch);
+            }
+            '\\' => match chars.peek().copied() {
+                Some(next @ ('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't')) => {
+                    chars.next();
+                    out.push('\\');
+                    out.push(next);
+                }
+                Some('u') => {
+                    chars.next();
+                    let mut lookahead = chars.clone();
+                    let is_valid_unicode = (0..4)
+                        .all(|_| matches!(lookahead.next(), Some(c) if c.is_ascii_hexdigit()));
+                    if is_valid_unicode {
+                        out.push_str("\\u");
+                    } else {
+                        out.push_str("\\\\u");
+                    }
+                }
+                Some(other) => {
+                    chars.next();
+                    out.push_str("\\\\");
+                    out.push(other);
+                }
+                None => {
+                    out.push('\\');
+                }
+            },
+            _ => out.push(ch),
+        }
     }
 
-    // Try fenced code blocks (```json ... ``` or ``` ... ```)
+    out
+}
+
+/// Extracts a valid JSON document from raw LLM/worker stdout (handling raw JSON, fenced code
+/// blocks, or JSON surrounded by commentary), with a deterministic fallback that repairs illegal
+/// backslash escapes inside string literals. Returns the exact `serde_json` diagnostic error if
+/// all extraction and repair attempts fail.
+pub fn extract_json_with_diagnostics(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("worker produced empty output".to_string());
+    }
+
+    let mut candidates: Vec<&str> = Vec::new();
+    fn push_unique<'a>(candidates: &mut Vec<&'a str>, cand: &'a str) {
+        if !cand.is_empty() && !candidates.contains(&cand) {
+            candidates.push(cand);
+        }
+    }
+
+    push_unique(&mut candidates, trimmed);
+
+    // Collect fenced code blocks (```json ... ``` or ``` ... ```)
     let mut rest = trimmed;
     while let Some(start) = rest.find("```") {
         let after_ticks = &rest[start + 3..];
         let body_start = after_ticks.find('\n').map(|i| i + 1).unwrap_or(0);
         let body = &after_ticks[body_start..];
         if let Some(end) = body.find("```") {
-            let candidate = body[..end].trim();
-            if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
-                return Some(candidate.to_string());
-            }
+            push_unique(&mut candidates, body[..end].trim());
             rest = &body[end + 3..];
         } else {
             break;
         }
     }
 
-    // Fallback: slice from first `{` to last `}`
-    let first = trimmed.find('{')?;
-    let last = trimmed.rfind('}')?;
-    if last > first {
-        let candidate = &trimmed[first..=last];
-        if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
-            return Some(candidate.to_string());
+    // Collect outermost `{ ... }` slice
+    if let (Some(first), Some(last)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && last > first
+    {
+        push_unique(&mut candidates, &trimmed[first..=last]);
+    }
+
+    // Pass 1: strict RFC 8259 JSON parsing
+    let mut first_error: Option<String> = None;
+    let mut json_like_error: Option<String> = None;
+    for &candidate in &candidates {
+        match serde_json::from_str::<serde_json::Value>(candidate) {
+            Ok(_) => return Ok(candidate.to_string()),
+            Err(err) => {
+                let msg = err.to_string();
+                if json_like_error.is_none()
+                    && (candidate.starts_with('{') || candidate.starts_with('['))
+                {
+                    json_like_error = Some(msg.clone());
+                }
+                if first_error.is_none() {
+                    first_error = Some(msg);
+                }
+            }
         }
     }
-    None
+
+    // Pass 2: targeted repair of illegal backslash escapes inside JSON strings
+    for &candidate in &candidates {
+        let repaired = repair_invalid_json_escapes(candidate);
+        if repaired != candidate && serde_json::from_str::<serde_json::Value>(&repaired).is_ok() {
+            return Ok(repaired);
+        }
+    }
+
+    Err(json_like_error
+        .or(first_error)
+        .unwrap_or_else(|| "no JSON object found in worker output".to_string()))
+}
+
+/// Extracts a JSON object from raw LLM/worker stdout (handles raw JSON, ```json fenced blocks,
+/// or JSON surrounded by brief commentary, plus automatic repair of invalid string escapes).
+pub fn extract_json_block(raw: &str) -> Option<String> {
+    extract_json_with_diagnostics(raw).ok()
 }
 
 #[cfg(test)]
@@ -755,6 +920,32 @@ mod tests {
         assert_eq!(
             extract_json_block(prose).as_deref(),
             Some(r#"{"summary": "wrapped", "questions": []}"#)
+        );
+    }
+
+    #[test]
+    fn repairs_invalid_regex_and_path_escapes_in_json_strings() {
+        let broken = r#"{"content":"expect(screen.getByText(/Captured Errors \(0\)/)).toBeTruthy();\nexpect(screen.getByText(/grace@trellis\.internal/)).toBeTruthy();\nconst re = /\d+\s+\w+/;\nconst win = 'C:\users\dev';\nconst ok = '\u0041 \\(already\\)';"}"#;
+        assert!(serde_json::from_str::<serde_json::Value>(broken).is_err());
+
+        let extracted = extract_json_with_diagnostics(broken).expect("should repair escapes");
+        let parsed: serde_json::Value = serde_json::from_str(&extracted).unwrap();
+        let content = parsed["content"].as_str().unwrap();
+
+        assert!(content.contains(r"/Captured Errors \(0\)/"));
+        assert!(content.contains(r"/grace@trellis\.internal/"));
+        assert!(content.contains(r"/\d+\s+\w+/"));
+        assert!(content.contains(r"C:\users\dev"));
+        assert!(content.contains("A \\(already\\)"));
+    }
+
+    #[test]
+    fn returns_exact_serde_json_error_when_unrecoverable() {
+        let truncated = "{\n  \"summary\": \"incomplete\",\n  \"tasks\": [\n    {\"id\": \"a\"";
+        let err = extract_json_with_diagnostics(truncated).unwrap_err();
+        assert!(
+            err.contains("EOF") || err.contains("line 4"),
+            "expected exact serde_json diagnostic, got: {err}"
         );
     }
 }

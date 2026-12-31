@@ -502,14 +502,52 @@ async fn run() -> Result<ExitCode> {
             let mut should_run_now = run_after;
             let plan = loop {
                 eprintln!("\nSynthesizing tasks, acceptance criteria, and holdout tests...");
-                let draft = synthesize_plan(
+                let draft = match synthesize_plan(
                     &engine,
                     &story_text,
                     &answers,
                     revision_feedback.as_deref(),
                     worker.as_deref(),
                 )
-                .await?;
+                .await
+                {
+                    Ok(draft) => draft,
+                    Err(err) => {
+                        if yes {
+                            return Err(err.into());
+                        }
+                        eprintln!("\nSynthesis failed: {err}");
+                        if !answers.is_empty() {
+                            eprintln!(
+                                "Your {} clarifying answer(s) have been preserved.",
+                                answers.len()
+                            );
+                        }
+                        loop {
+                            let choice = prompt_line(
+                                "\nAction: [r]etry synthesis, [f]eedback & retry, [c]ancel: ",
+                            )?;
+                            match choice.trim().to_ascii_lowercase().as_str() {
+                                "" | "r" | "retry" => break,
+                                "f" | "feedback" => {
+                                    let fb = prompt_line("Revision feedback: ")?;
+                                    revision_feedback = Some(fb);
+                                    break;
+                                }
+                                "c" | "cancel" => {
+                                    println!("Intake cancelled; nothing was queued.");
+                                    return Ok(ExitCode::SUCCESS);
+                                }
+                                other => {
+                                    println!(
+                                        "Unrecognized choice `{other}`; please choose r, f, or c."
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
 
                 print_intake_plan(&draft);
 
@@ -517,25 +555,43 @@ async fn run() -> Result<ExitCode> {
                     break draft;
                 }
 
-                let choice = prompt_line(
-                    "\nAction: [a]pprove & queue, [r]un now, [f]eedback to revise, [c]ancel: ",
-                )?;
-                match choice.trim().to_ascii_lowercase().as_str() {
-                    "" | "a" | "approve" => break draft,
-                    "r" | "run" => {
+                enum DraftAction {
+                    Approve,
+                    RunNow,
+                    Revise(String),
+                    Cancel,
+                }
+
+                let action = loop {
+                    let choice = prompt_line(
+                        "\nAction: [a]pprove & queue, [r]un now, [f]eedback to revise, [c]ancel: ",
+                    )?;
+                    match choice.trim().to_ascii_lowercase().as_str() {
+                        "" | "a" | "approve" => break DraftAction::Approve,
+                        "r" | "run" => break DraftAction::RunNow,
+                        "f" | "feedback" => {
+                            let fb = prompt_line("Revision feedback: ")?;
+                            break DraftAction::Revise(fb);
+                        }
+                        "c" | "cancel" => break DraftAction::Cancel,
+                        other => {
+                            println!("Unrecognized choice `{other}`; please choose a, r, f, or c.");
+                        }
+                    }
+                };
+
+                match action {
+                    DraftAction::Approve => break draft,
+                    DraftAction::RunNow => {
                         should_run_now = true;
                         break draft;
                     }
-                    "f" | "feedback" => {
-                        let fb = prompt_line("Revision feedback: ")?;
+                    DraftAction::Revise(fb) => {
                         revision_feedback = Some(fb);
                     }
-                    "c" | "cancel" => {
+                    DraftAction::Cancel => {
                         println!("Intake cancelled; nothing was queued.");
                         return Ok(ExitCode::SUCCESS);
-                    }
-                    other => {
-                        println!("Unrecognized choice `{other}`; please choose a, r, f, or c.");
                     }
                 }
             };
