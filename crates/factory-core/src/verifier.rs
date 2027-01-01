@@ -2,6 +2,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use uuid::Uuid;
 
 use crate::config::{CheckSpec, FactoryConfig, HoldoutOverlay};
 use crate::error::Result;
@@ -115,6 +116,77 @@ impl Drop for OverlayGuard {
     }
 }
 
+/// RAII guard that removes an ephemeral worktree-scoped copy of `$FACTORY_HOLDOUT_DIR`
+/// as soon as a Tier 2 holdout check finishes (even on timeout, error, or panic).
+struct StagedHoldoutDirGuard {
+    dir: PathBuf,
+}
+
+impl StagedHoldoutDirGuard {
+    fn stage(holdout_dir: &Path, workdir: &Path) -> std::result::Result<Self, String> {
+        let dir_name = format!(".factory-holdout-{}", &Uuid::new_v4().to_string()[..8]);
+        let staged = workdir.join(dir_name);
+        std::fs::create_dir_all(&staged).map_err(|e| {
+            format!(
+                "failed to create staged holdout directory {}: {e}",
+                staged.display()
+            )
+        })?;
+
+        let guard = Self {
+            dir: staged.clone(),
+        };
+        copy_dir_recursive(holdout_dir, &staged).map_err(|e| {
+            format!(
+                "failed to stage holdout directory {} into {}: {e}",
+                holdout_dir.display(),
+                staged.display()
+            )
+        })?;
+        Ok(guard)
+    }
+}
+
+impl Drop for StagedHoldoutDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".git"
+            || name_str == "node_modules"
+            || name_str.starts_with(".factory-holdout-")
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if file_type.is_dir() {
+            std::fs::create_dir_all(&dst_path)?;
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_path_inside(candidate: &Path, parent: &Path) -> bool {
+    match (
+        std::fs::canonicalize(candidate),
+        std::fs::canonicalize(parent),
+    ) {
+        (Ok(c), Ok(p)) => c.starts_with(&p),
+        _ => candidate.starts_with(parent),
+    }
+}
+
 pub(crate) fn validate_relative_overlay_path(
     rel: &str,
     label: &str,
@@ -179,11 +251,39 @@ impl ShellVerifier {
             None
         };
 
+        let _staged_holdout_guard = if tier == CheckTier::Holdout
+            && spec.command.contains("FACTORY_HOLDOUT_DIR")
+            && self.holdout_dir.is_dir()
+            && !is_path_inside(&self.holdout_dir, workdir)
+        {
+            match StagedHoldoutDirGuard::stage(&self.holdout_dir, workdir) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    return CheckResult {
+                        name: spec.name.clone(),
+                        tier,
+                        command: spec.command.clone(),
+                        passed: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: err,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
         let mut cmd = shell_command(&spec.command);
         cmd.current_dir(workdir).env("FACTORY_TASK_ID", task_id);
 
         if tier == CheckTier::Holdout {
-            cmd.env("FACTORY_HOLDOUT_DIR", &self.holdout_dir);
+            let effective_holdout_dir = _staged_holdout_guard
+                .as_ref()
+                .map(|g| g.dir.as_path())
+                .unwrap_or(self.holdout_dir.as_path());
+            cmd.env("FACTORY_HOLDOUT_DIR", effective_holdout_dir);
         } else {
             cmd.env_remove("FACTORY_HOLDOUT_DIR");
         }

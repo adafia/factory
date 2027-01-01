@@ -368,8 +368,8 @@ Rules:
 - Each task `title` MUST follow Conventional Commits (e.g. `feat(auth): add password reset flow`).
 - Every task must include concrete, testable `acceptance_criteria`.
 - Generate `holdout_files` containing real, self-contained behavioral tests that verify the acceptance criteria independently of the worker:
-  - For native test runners (Vitest, Jest, pytest, etc.), set `mount_to` to a clean non-conflicting path inside the worktree (e.g. `tests/__holdout__/feature.holdout.test.ts`), and set `holdout_checks[].command` to run that test file. The verifier will temporarily mount the file during Tier 2 verification and delete it immediately afterward.
-  - For standalone scripts, omit `mount_to` and reference `$FACTORY_HOLDOUT_DIR/<task-id>/<filename>` in `holdout_checks[].command`.
+  - For native test runners (Vitest, Jest, Playwright, pytest, etc.) AND any verification scripts that import workspace/project packages (e.g. Node `.mjs`/`.cjs`/`.js`/`.ts` scripts importing workspace packages), ALWAYS set `mount_to` to a clean non-conflicting path inside the worktree (e.g. `tests/__holdout__/feature.holdout.test.ts` or `tests/__holdout__/verify-esm.mjs`), and invoke that mounted path in `holdout_checks[].command`. The verifier temporarily mounts the file during Tier 2 verification and deletes it immediately afterward.
+  - Only omit `mount_to` (referencing `$FACTORY_HOLDOUT_DIR/<task-id>/<filename>` in `holdout_checks[].command`) for standalone shell/CLI scripts or auxiliary data fixtures.
   - PREFERRED for holdout file content (avoids JSON string-escaping bugs with regexes/backslashes): write each holdout file directly to `{staging_dir_display}/<task-id>/<filename>` (also exposed via `$FACTORY_INTAKE_STAGING_DIR`) and omit `"content"` in the JSON. If you do not have filesystem write tools, include `"content"` inline in the JSON and properly double-escape backslashes (`\\`, `\\(`, `\\.`, `\\d`).
 
 Return ONLY valid JSON matching this exact schema (no commentary outside JSON):

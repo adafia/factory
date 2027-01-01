@@ -576,3 +576,123 @@ cat '{}'
         std::env::remove_var("FACTORY_CACHE_DIR");
     }
 }
+
+#[tokio::test]
+async fn holdout_script_via_factory_holdout_dir_resolves_worktree_packages_and_cleans_up() {
+    let repo_dir = TempDir::new().unwrap();
+    let holdout_root = TempDir::new().unwrap();
+    let workdir = TempDir::new().unwrap();
+
+    // Populate a worktree-local node_modules package completely separate from holdout_root
+    let pkg_dir = workdir.path().join("node_modules/@demo/pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        r#"{"name":"@demo/pkg","type":"module","main":"index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(pkg_dir.join("index.js"), "export const answer = 42;\n").unwrap();
+
+    // Place standalone holdout scripts in the external holdout_root
+    let task_holdout = holdout_root.path().join("esm-task");
+    std::fs::create_dir_all(&task_holdout).unwrap();
+    std::fs::write(
+        task_holdout.join("verify.mjs"),
+        r#"import assert from 'node:assert/strict';
+const mod = await import('@demo/pkg');
+assert.equal(mod.answer, 42);
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = FactoryConfig::default();
+    cfg.verification.holdout_dir = Some(holdout_root.path().to_path_buf());
+    let verifier = ShellVerifier::new(repo_dir.path(), &cfg);
+
+    // 1. Cross-platform check verifying FACTORY_HOLDOUT_DIR is staged inside workdir so
+    //    ancestor lookup from the script path reaches workdir/node_modules/@demo/pkg/index.js
+    let ancestor_check_cmd = if cfg!(windows) {
+        r#"powershell -NoProfile -NonInteractive -Command "$scriptDir = Join-Path $env:FACTORY_HOLDOUT_DIR 'esm-task'; $ancestor = Split-Path (Split-Path $scriptDir -Parent) -Parent; if (-not (Test-Path (Join-Path $ancestor 'node_modules\@demo\pkg\index.js'))) { exit 1 }""#.to_string()
+    } else {
+        r#"test -f "$FACTORY_HOLDOUT_DIR/../node_modules/@demo/pkg/index.js""#.to_string()
+    };
+
+    // 2. Check that does NOT reference FACTORY_HOLDOUT_DIR must NOT create .factory-holdout-*
+    let no_stage_cmd = if cfg!(windows) {
+        r#"powershell -NoProfile -NonInteractive -Command "if (Get-ChildItem -Force -Filter '.factory-holdout-*') { exit 1 }""#.to_string()
+    } else {
+        r#"test -z "$(ls -A | grep '^\.factory-holdout-' || true)""#.to_string()
+    };
+
+    let mut checks = vec![
+        CheckSpec {
+            name: "staged-ancestor-check".to_string(),
+            command: ancestor_check_cmd,
+            timeout_secs: 30,
+            overlay_files: vec![],
+        },
+        CheckSpec {
+            name: "no-unneeded-staging".to_string(),
+            command: no_stage_cmd,
+            timeout_secs: 30,
+            overlay_files: vec![],
+        },
+    ];
+
+    // 3. When Node.js is available, also verify real Node ESM bare-specifier resolution!
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_node {
+        let node_cmd = if cfg!(windows) {
+            r#"node "%FACTORY_HOLDOUT_DIR%\esm-task\verify.mjs""#.to_string()
+        } else {
+            r#"node "$FACTORY_HOLDOUT_DIR/esm-task/verify.mjs""#.to_string()
+        };
+        checks.push(CheckSpec {
+            name: "node-esm-bare-specifier".to_string(),
+            command: node_cmd,
+            timeout_secs: 30,
+            overlay_files: vec![],
+        });
+    }
+
+    let task = WorkSpec {
+        id: Some("esm-task".to_string()),
+        title: "feat: esm holdout test".to_string(),
+        description: String::new(),
+        acceptance_criteria: vec![],
+        base_branch: None,
+        worker: None,
+        depends_on: vec![],
+        max_attempts: Some(1),
+        timeout_secs: Some(30),
+        require_approval: Some(false),
+        holdout_checks: checks,
+    }
+    .try_into_work_item(&cfg)
+    .unwrap();
+
+    let report = verifier.verify(workdir.path(), &task).await.unwrap();
+    assert!(
+        report.passed,
+        "expected worktree-staged holdout checks to pass: {report:?}"
+    );
+
+    // Ephemeral .factory-holdout-* directories must be completely removed after verify()
+    let leftovers: Vec<_> = std::fs::read_dir(workdir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".factory-holdout-")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected staged holdout dir cleanup, found leftovers: {leftovers:?}"
+    );
+}
